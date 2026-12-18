@@ -74,6 +74,14 @@ conda activate scilpy   # or whatever you named your environment
 
 Any installation method is supported (conda, pip, container bind-mount) as long as `scil_tractogram_filter_by_roi` and related tools resolve on the command line. The ScilPy version is logged automatically at runtime in the KUL_FWT_TCKs log file. v2.3.0 is the version tested with this release.
 
+### Python for the `KUL_FWT_*.py` helpers
+
+The TCKs scripts run their Python helpers (outlier rejection, FBC, tractometry profiles, spider plots, the bundle report, screenshots) with one interpreter chosen at startup, before any tracking, not with whichever `python3` comes first on `PATH`. If `KUL_PYTHON` is set, that interpreter is the only candidate; otherwise the first of these that can import every module the run needs is used: `python3` on `PATH`, the interpreter of the `scil_*` scripts, `/opt/kul_software/miniforge3/envs/scilpy/bin/python`, FreeSurfer's `fspython`. The modules depend on the options: `numpy dipy scilpy nibabel scipy` when filtering (`-f` 1-3), `matplotlib nibabel dipy scipy` with `-Q`, `PIL matplotlib nibabel dipy nilearn` with `-S`. If none has them the script stops at once and says what it tried; the interpreter in use is written to the log.
+
+```bash
+export KUL_PYTHON=/opt/kul_software/miniforge3/envs/scilpy/bin/python   # optional
+```
+
 ---
 
 ## Configuration file explained
@@ -122,7 +130,21 @@ Generates the VOIs needed for fiber tracking by `KUL_FWT_make_TCKs.sh`, from the
 |---|---|
 | `-n` | Number of CPUs for parallelisation (default: 6) |
 | `-o` | Full path to output dir (default: `./sub-*_ses-*_KUL_FWT_output`) |
+| `-N` | Tracking will use the mtnormalise'd dhollander FOD (`KUL_FWT_make_TCKs.sh -N`): stop now if `dhollander_wmfod_norm_reg2T1w.mif` is not under `-d`, rather than after the VOIs. The VOIs themselves do not depend on the FOD |
 | `-h` | Prints help menu |
+
+#### dMRI input overrides (for pipelines other than KUL_dwiprep)
+
+| Flag | Meaning |
+|---|---|
+| `-G` | Full path to FA map (`.nii.gz`); determines the output space of all VOIs, so it must match the space of the FOD used by `KUL_FWT_make_TCKs.sh` |
+| `-D` | Full path to preprocessed DWI (`.mif` or `.nii.gz`); used to compute tensors and FA if not provided |
+| `-B` | Full path to brain mask co-registered with the DWI/FA (`.nii.gz`) |
+
+### Exit status
+
+- Each bundle's VOIs are marked done (`<BUNDLE>_VOIs.done`, one line per VOI segment) only when every segment of its recipe was built. A bundle with a failed segment, or with no recipe, gets no marker and is listed at the end of the log, and the script exits 1. Rerunning rebuilds only the bundles without a complete marker.
+- A recon-all-clinical subject is refused until its brain mask has been completed to the whole brain (KUL_NIS `KUL_recon_all_clinical_fullbrain`, which keeps the originals as `mri/brainmask.cerebrum.mgz`). FWT files older than that completion were made from the cerebrum-only images: the FS `brain/brainmask.nii.gz` conversions and FWT's fornix segmentation (`sub-*_Fx_aseg.mgz`) are removed and remade when no FWT output depends on them yet; otherwise the script stops and lists what to delete (the prep, VOIs and TCKs folders of the earlier run).
 
 ---
 
@@ -166,8 +188,14 @@ Creates all bundles specified in the input config file, using the inclusion and 
 | `-o` | Full path to output dir (default: `./sub-*_ses-*_KUL_FWT_output`) |
 | `-Q` | If set, quantitative and qualitative analyses will be done (along-tract tractometry, per-bundle connectivity, and the interactive per-bundle HTML report — see [Outputs](#outputs) below) |
 | `-S` | If set, screenshots will be taken of each bundle (and assembled into one subject-level HTML contact sheet — see [Outputs](#outputs) below) |
+| `-N` | Track (and compute SIFT2 and the `-Q` fixel metrics) on the mtnormalise'd dhollander WM FOD (`dhollander_wmfod_norm_reg2T1w.mif`, from `KUL_dwiprep.sh -N` and `KUL_dwiprep_anat.sh -N`) instead of `dhollander_wmfod_reg2T1w.mif`. Wins over an auto-discovered LoRE-SD ODF; stops with an error together with `-W`, `-L` or `-U`, or if the file is not found |
+| `-D` | tckgen's stock seeding budget: drops `-seeds` from every bundle-specific tckgen, so tckgen stops after its own default of 1000 × `-select` seeds. Without `-D` the script's default is kept (`-seeds` 10000 × `-select`). A hard bundle can then come back under its target count sooner; whole-brain tckgen (`-T 2/3`) is unaffected |
 | `-n` | Number of CPUs for parallelisation (default: 6) |
 | `-h` | Prints help menu |
+
+#### Which FOD is tracked
+
+Without overrides the FOD is found under `-d`: the dhollander FOD, or, when a LoRE-SD ODF is also present, the LoRE-SD ODF — except when the dhollander FOD is SS3T-CSD (single-shell data), which is then kept; `-L` or `-U` still select LoRE-SD, `-N` the mtnormalise'd FOD, `-W` a given file. The choice, and the tckgen `-cutoff` that goes with it, is recorded in `<output>/sub-*_prep/fod_source.txt`. The fixel metrics, SIFT2 weights and tractograms already in the output folder are reused, so a rerun whose FOD or cutoff differs from that record stops and lists the cached outputs to delete (or use another `-o`). Output folders made before the record existed get one written, with a warning.
 
 #### dMRI input overrides (for pipelines other than KUL_dwiprep)
 
@@ -178,6 +206,10 @@ Creates all bundles specified in the input config file, using the inclusion and 
 | `-B` | Full path to brain mask co-registered with the FOD (`.nii.gz`) |
 | `-L` | Full path to LoRE-SD ODF (same space as the VOI masks); overrides `-W` when given |
 | `-C` | Full path to LoRE-SD contrasts directory |
+
+#### Exit status
+
+Bundles are only tracked when their `<BUNDLE>_VOIs.done` marker has one line per VOI segment of the recipe; a missing or short marker is logged as an error and the bundle is skipped. Every bundle's exit status is collected; failed and skipped bundles are listed at the end of the log and the script exits 1 (KUL_NIS writes `FWT.done` only on exit 0). The end-of-run spider plots (`-Q`) also count; the end-of-run bundle report (`-S`) only warns.
 
 #### Experimental opt-ins
 
@@ -192,7 +224,18 @@ All default to off; without them behaviour is unchanged.
 | `-Z <mm>` | Explicit tckgen `-step` override, replacing its default (0.5 × voxel size for iFOD2) |
 | `-Y` | Use `-seed_random_per_voxel` instead of `-seed_voxels`, with per-VOI seed counts weighted *inversely* to voxel count (~50000 attempts per seed VOI regardless of size). Fixed total budget, so a bundle may come back under `-select` |
 | `-M <N>` | Exclude the outermost N-voxel rind from the tckgen tracking mask, for `-T 1/4/5` only. Erodes the whole CSF-stripped brain mask by N passes, then adds back corpus callosum, fornix, brainstem and the periventricular zone |
-| `-X <val>` | Explicit tckgen `-cutoff` (FOD amplitude at which a streamline terminates; an FA threshold for the tensor/FACT algorithms). Applies to every tckgen in the run, bundle-specific and whole-brain. Without it the cutoff follows the reconstruction: MRtrix's own default for an ordinary CSD FOD, `0.05` for a LoRE-SD one, since the two are not on the same amplitude scale. Set it to pin one value across reconstructions — what you want when *comparing* them |
+| `-X <val>` | Explicit tckgen `-cutoff` (FOD amplitude at which a streamline terminates; an FA threshold for the tensor/FACT algorithms). Applies to every tckgen in the run, bundle-specific and whole-brain. Without it: `0.05` for a LoRE-SD ODF (any `-T`; the LoRE-SD developer's advice for its amplitude scale), for `-T 4` (ACT-like; MRtrix halves its default under ACT) and for `-T 5` on a msmt_csd FOD; otherwise MRtrix's own default, `0.10` (`-T 3` passes `-act`, so MRtrix halves it itself). The template script uses `0.05` for `-T 4` only. Set `-X` to pin one value across reconstructions — what you want when *comparing* them |
+
+---
+
+## Template scripts (`KUL_FWT_make_VOIs_4Temp.sh`, `KUL_FWT_make_TCKs_4Temp.sh`)
+
+For group-averaged template data: `-d` holds the FOD template (`fod_template.mif`, its first volume `fod_template_firstvol.nii.gz` and mask `fod_temp_mask.nii.gz`) and `-F` the FreeSurfer run on the T1 template. Tracking happens on the FOD template's grid.
+
+- `KUL_FWT_make_VOIs_4Temp.sh` takes `-p -s -F -c -d -o -n -h` as above, plus `-I`: the FreeSurfer input is already in the space of the FOD template (e.g. recon-all on a T1 template built with the same warps as the FOD template), so an identity FOD↔FS transform is used instead of registering the FOD l=0 image to the FS brain. Deleting `sub-*_T1bm_MSinFOD_minCSF.nii.gz` in the prep folder rebuilds the CSF masks and the CSF-stripped tracking mask; the PD25 thalamic VOIs are built on any run that lacks them.
+- `KUL_FWT_make_TCKs_4Temp.sh` takes the `KUL_FWT_make_TCKs.sh` options `-p -s -T -F -c -d -o -a -f -Q -S -R -K -O -Z -Y -D -M -X -n -h`. It has no dMRI overrides and no LoRE-SD/`-N` input: it always tracks on `fod_template.mif` (`-a` iFOD2, iFOD1 or SD_STREAM).
+
+Both behave as the single-subject scripts for markers, exit status and the FOD record.
 
 ---
 
@@ -204,8 +247,8 @@ Per bundle, under `<output>/sub-*_TCKs_output/<BUNDLE>_output/`:
 |---|---|---|
 | `<BUNDLE>_fin_BT_<algo>.tck` | — | The final bundle, MRtrix format |
 | `<BUNDLE>_fin_BT_<algo>.trk` | scilpy | The same bundle in TrackVis format, for **freeview**, which does not read `.tck` |
-| `Screenshots/*.png` | `-S` | 3 orientations × 4 renderings (tract alone / over anatomy, 3D / glass brain) |
-| `QQ/*_scores_*.txt` | `-Q` | Along-tract profiles, one row per segment, per metric |
+| `Screenshots/*.png` | `-S` | 3 orientations × 3 renderings (tract alone in 3D, tract over anatomy in 3D, glass brain) |
+| `QQ/*_scores_*.txt` | `-Q` | Along-tract profiles, one row per segment, per metric: FA, ADC, AD, RD, TDI, length, curvature, peak count; the fixel metrics FD, Disp and Peaks; the LoRE-SD contrasts when the subject has them; and, when KUL_dwiprep made free-water eliminated DTI (`qa/fwe/fwe_*_reg2T1w.nii.gz`), FW_f, FWE_FA, FWE_MD, FWE_AD and FWE_RD. Metrics a subject does not have are skipped |
 | `QQ/*_connectivity_matrix.csv` | `-Q` | Endpoint parcel × parcel streamline counts |
 | `QQ/sub-*_spider3d_<BUNDLE>.html` | `-Q` | **Interactive per-bundle report** (see below) |
 
@@ -218,6 +261,6 @@ And per subject, at the top of `sub-*_TCKs_output/`:
 
 **The per-bundle HTML** is self-contained (inline SVG and JS, no sibling files or network access) so it can be copied anywhere. It shows a drag-to-rotate 3D tower of the metric fingerprint beside the actual bundle geometry, an along-tract profile for every metric, and an endpoint-connectivity section naming the parcels the bundle joins — a ranked pair table plus a heatmap restricted to the parcels actually touched. Every axis is normalised across *this subject's own* bundles, since a single clinical subject has no population reference.
 
-**The contact sheet** puts every bundle on one page: three orientations each, with the rendering switchable for all bundles at once, a filter box, each bundle's strongest endpoint pair in its caption, and a link to that bundle's detail page. Screenshots are downscaled and JPEG-encoded on the way in (the raw PNGs total ~32 MB per subject, which no browser opens comfortably as base64). The links are bare filenames, so if you copy these out, keep the contact sheet and the per-bundle pages in the same directory.
+**The contact sheet** puts every bundle of the run on one page, also those not finished yet, with their status: three orientations each, with the rendering switchable for all bundles at once, a filter box, each bundle's strongest endpoint pair in its caption, and that bundle's detail page (`-Q`) embedded. It is written before the first bundle, after each bundle's screenshots and at the end; while the run is going an open browser tab reloads itself. Screenshots are downscaled and JPEG-encoded on the way in (the raw PNGs total ~32 MB per subject, which no browser opens comfortably as base64). The page is one self-contained file.
 
 **`.trk` reference space.** The conversion uses the subject's FA image, not the FreeSurfer parcellation passed to `-F`. `KUL_FWT_make_VOIs.sh` registers FreeSurfer to FA itself and warps every label into FA space, so tracking — and therefore these streamlines — happen in FA space. Those two frames coincide only when the dMRI was already aligned to the T1w upstream; if it was not (a separate session, say), an FS-space reference would produce a `.trk` that renders offset in freeview. `.tck` carries no reference at all, which is why this distinction only matters for the `.trk`.

@@ -27,9 +27,6 @@ import dipy.tracking.streamline as dts
 from nilearn import plotting
 
 
-# inputfile = '/media/rad/Data/DF_final/sub-S5_KUL_WBTCK_Seg_output/sub-S5_TCKs_output/CST_LT_output/CST_LT_fin_WB_iFOD2_inMNI.tck'
-# mdir = '/media/rad/Data/DF_final/sub-S5_KUL_WBTCK_Seg_output/sub-S5_prep'
-# vdir = '/media/rad/Data/DF_final/sub-S5_KUL_WBTCK_Seg_output/sub-S5_VOIs/CST_LT_VOIs_inMNI'
 
 def main(argv):
     inputfile = ''

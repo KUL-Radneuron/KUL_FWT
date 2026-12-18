@@ -9,9 +9,7 @@ import dipy.tracking.streamline as dts
 from nilearn import plotting
 from dipy.viz import actor, window, colormap as cmap
 
-# inputfile = '/media/rad/Data/DF_final/sub-S5_KUL_WBTCK_Seg_output/sub-S5_TCKs_output/CST_LT_output/QQ/CST_LT_fin_WB_iFOD2_rs50_segments_MNI.nii.gz'
 
-# inputfile = '/media/rad/Data/DF_final/trial_warp_segment.nii.gz'
 
 def main(argv):
     inputfile = ''

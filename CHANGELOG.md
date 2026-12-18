@@ -15,6 +15,280 @@ entries below are the detailed change log.
   then delete the old local branch (`git branch -D KUL_FWT_v2.0`).
   Never merge or pull the old branch into the new one.
 
+
+## Unreleased (2026-12-18 — DRT through VIM, reproducible RecoBundles)
+
+### DRT thalamic waypoint: VIM instead of VL
+
+- `track_recipes_v2/DRT_{LT,RT}.txt` (and the legacy `track_recipes/` copies): `incs3` is
+  `PD25_VIM_{LT,RT}_custom` (the composite built since the 2026-08-08 entry below) instead
+  of `PD25_VL_{LT,RT}_custom`. VL covers VLa as well as VLp; VLa mainly receives pallidal,
+  not cerebellar, input, and VIM is the clinical tremor target. Nothing else in the recipe
+  changes; the CPCT recipes keep VL.
+- Tested on one single-shell subject (SS3T FOD, `-T 1 -a iFOD2 -f 1`), each waypoint
+  tracked with the same settings and filtered with five RecoBundles seeds:
+  - 11% (left) and 24% (right) of the VL-based initial streamlines never pass through
+    VIM; about 80% of those miss VLp as well, i.e. reach VL only through VLa.
+  - Final streamlines, VIM vs VL (mean of the five seeds): 934 vs 840 left, 914 vs 1209
+    right, where VL keeps the VLa streamlines. Bundle volume: 18.1 vs 18.1 cm3 left,
+    20.8 vs 24.5 cm3 right. On visual review the VIM-based bundles looked the cleanest of
+    the three (VL, VLp only, VIM).
+  - Same seed budget, similar yield to VLp only: 1633 vs 1625 initial streamlines left,
+    1248 vs 1361 right (VL: 1792 and 1738, the difference being the streamlines that
+    miss VIM).
+  - The VIM ROI fell 85-92% in FreeSurfer's own VLp nucleus and 100% inside the
+    FreeSurfer thalamus.
+- VIM is small (150-200 mm3 per side, about 50-60 voxels at a typical DWI resolution), so
+  check its position in the VOI screenshots of subjects with atrophy, a lesion near the
+  thalamus or a poor registration; `PD25_VL_{LT,RT}_custom` is still built and can be put
+  back in the recipe for such a study.
+
+### RecoBundles is seeded
+
+- `KUL_FWT_make_TCKs.sh` / `_4Temp`: RecoBundles started from a random state, so the same
+  data gave a different final bundle on every run (six identical runs of the DRT kept
+  772-1131 streamlines). All three calls in each script now pass `--seed`: the bootstrap
+  runs of `-R` use their run index (they already shuffled with it), the other two calls
+  a fixed `reco_seed=0`. Two runs on the same data now keep the same streamlines.
+
+### Small
+
+- The thread-planning line counted the comment row of the tracks list as a bundle
+  (`bundles=25` for 24); it now counts real bundles only.
+
+## Unreleased (2026-12-16 — no silent failures: incomplete VOIs, failed bundles, FOD changes, Python helpers)
+
+### Incomplete VOI sets are no longer tracked
+
+- `KUL_FWT_make_VOIs.sh` / `_4Temp`: a bundle's finished segments are written to
+  `<bundle>_VOIs.inprogress`, renamed to `<bundle>_VOIs.done` only when every segment
+  of the recipe succeeded. Before, each segment appended to `_VOIs.done` directly, a
+  failed segment only logged an error, and `KUL_FWT_make_TCKs.sh` tracked the bundle
+  with whichever `incs*`/`excs` files existed, i.e. with fewer constraints than the
+  recipe. A bundle with a failed segment, or with no recipe, is listed at the end of the
+  log and the script exits 1 (it exited 0).
+- `KUL_FWT_make_TCKs.sh` / `_4Temp`: a bundle is only dispatched when its marker has one
+  line per recipe segment (counted as in the VOIs scripts). A missing or short marker is
+  an error for that bundle, which is skipped and counted as failed.
+
+### Failed bundles fail the run
+
+- `KUL_dispatch_bundles` waited with a plain `wait`, which drops exit codes, so a bundle
+  whose `task_exec` failed went unnoticed and the run ended with exit 0 (and KUL_NIS
+  wrote `FWT.done`). Each bundle's PID is now waited for; failed and skipped bundles are
+  listed at the end of the main log and the script exits 1. (A screenshot crash is
+  only a warning: see "Small" below.)
+- The main log no longer switches to the last dispatched bundle's log: the "Bundle X: see
+  ..." lines and everything after the dispatch (spider plots, report, summary) go to the
+  run's main log again.
+- When only one of `Part1.done` and `Part2.done` exists, the TCKs scripts stop with an
+  error; they used to run to the end without tracking anything and exit 0.
+
+### Waits that kept no exit codes (VOIs)
+
+- `PD25_lab_gen` (both VOIs scripts) waited with plain `wait`s, so a failed PD25 ROI step
+  was lost and `priors_warped.done` was written anyway; its own marker
+  (`PD25_Pulvi_exc_rois_LT_custom.nii.gz`, written part-way through) then made every
+  later run skip the PD25 VOIs. Every wait now checks the exit codes; on a failure the
+  marker is removed and the script stops. It also waits for the warped PD25 atlas and
+  hemisphere masks (background jobs of its caller) before reading them; the first
+  label-separation jobs could start before the warp had finished.
+- The wait for the custom-VOI jobs before the bundle loop checks their exit codes too.
+
+### Template folders (`KUL_FWT_make_VOIs_4Temp.sh`)
+
+- `PD25_lab_gen` runs after the Part 1 gate, not inside `priors_warped.done`'s block, so
+  template folders that already had `Part1.done` now get the PD25 ROIs (the entry above
+  said they did; they did not).
+- The CSF mask, its inverse and `*_T1bm_MSinFOD_minCSF.nii.gz` are built after the Part 1
+  gate, guarded by the minCSF file itself: deleting it (as the entry above says) now
+  rebuilds it. `KUL_FWT_make_TCKs_4Temp.sh` (and `KUL_FWT_make_TCKs.sh`) also say once
+  in the main log when it is missing and every bundle falls back to the full brain mask.
+
+### FOD changes between runs
+
+- The TCKs scripts write `<prep>/fod_source.txt`: the FOD in use (relative to `-d`), its
+  kind (`csd`, `ss3t_csd`, `lore_sd`, `lore_sd_rfa_modulated`,
+  `dhollander_mtnormalise`, `template`) and the tckgen cutoff per `-T`/`-a`. The fixel
+  metrics, SIFT2 weights, whole-brain tractogram and bundle outputs are reused on
+  existence alone, so a rerun after the FOD choice changed (e.g. SS3T now preferred over
+  LoRE-SD, `-N`, `-X`) mixed old and new results. A mismatch with any of those cached
+  stops the run and lists what to delete. An output folder with caches but no stamp gets
+  one, with a warning.
+- A rerun that found the SIFT2 weights left `sift_str` unset, so the bundles of a `-T 2/3`
+  rerun were selected without `-tck_weights_in`. It is now set in both branches.
+
+### recon-all-clinical subjects completed after an FWT run
+
+- The refusal checked only the FreeSurfer folder. Once `brainmask.cerebrum.mgz` exists,
+  FWT files older than it were made from the cerebrum-only images and were reused: the
+  FS `brain/brainmask.nii.gz` conversions, FWT's own fornix segmentation
+  (`sub-*_Fx_aseg.mgz`, `mri_cc` on the clipped `norm.mgz`), the FS↔template and FS↔FA/FOD
+  registrations, the T1 brain mask and the CSF-stripped tracking mask. The three files in
+  the FS folder are removed and remade when no FWT output depends on them yet; otherwise
+  both VOIs scripts stop and list what to delete.
+
+### Python helpers
+
+- The TCKs scripts pick the interpreter for every `KUL_FWT_*.py` helper at startup:
+  `KUL_PYTHON` if set, else the first of `python3` on PATH, the `scil_*` scripts'
+  interpreter, the scilpy conda env and `fspython` that imports the modules this run needs
+  (by `-f`, `-Q`, `-S`). None: stop before any tracking. Before, the helpers ran on
+  whichever `python3` was first on PATH (here the KUL_dicom env, without matplotlib and
+  nibabel): the per-bundle spider plot failed quietly into the bundle log, and the
+  end-of-run one failed the whole run after hours of tracking.
+- The end-of-run bundle report is called directly and only warns on failure (it went
+  through `task_exec`, which exits 1). The end-of-run spider plots no longer stop the
+  run before the report; a failure still makes the exit status 1. The per-bundle spider
+  and report updates warn in the bundle log when they fail.
+
+### Small
+
+- `KUL_FWT_make_TCKs.sh -Q`: the free-water eliminated DTI maps are copied again when
+  KUL_dwiprep has remade them since, and a failed copy is a warning (it was unchecked).
+  When they are new or remade, the tractometry (QQ) of the bundles already profiled is
+  redone, so no profile lacks them or carries the old ones.
+- Screenshots run in a subshell: a crash (the fury `--local_coloring` bug seen on CST) is
+  a warning and no longer fails the bundle, and through it the run; no `Sc_done` marker
+  is written, so a rerun retries them.
+- `-a SD_STREAM` (as the usage text spells it) matched no branch, so it got no tracking
+  string; it is now read as `SD_Stream`.
+- `KUL_FWT_make_VOIs.sh` no longer accepts `-t`, which it ignored.
+- Commented-out local test paths removed from three Python helpers.
+- Default tckgen cutoff (no `-X`): `0.05` for `-T 4`, which mimics ACT, because MRtrix
+  halves its 0.10 default under `-act`; for `-T 5` on a msmt_csd FOD (the same reason);
+  and, as before, for a LoRE-SD ODF whatever `-T`. Every other case keeps MRtrix's 0.10,
+  SS3T FODs under `-T 5` included. The log says which rule set it. Comments that said
+  0.05 applied to every reconstruction are corrected. `KUL_FWT_make_TCKs_4Temp.sh` uses
+  0.05 for `-T 4` only: a template FOD does not record whether it came from msmt_csd or
+  SS3T.
+- The `.trk` beside a final `.tck` is remade when the `.tck` is newer.
+- README: `-N`/`-D` (TCKs), `-N` and the dMRI overrides (VOIs), the template scripts and
+  `-I`, the FWE metrics, exit status, the FOD record and the Python interpreter;
+  screenshots are 3 orientations × 3 renderings.
+
+## Unreleased (2026-12-16 — live bundle report, SS3T FOD preferred for single-shell data, template-script fixes)
+
+### `KUL_FWT_make_VOIs.sh`: refuses recon-all-clinical subjects with the cerebrum-only mask
+
+- recon-all-clinical's `brainmask.mgz` (the tracking mask) and `brain.mgz` miss most of
+  the brainstem and cerebellum. KUL_NIS/KUL_VBG now complete them
+  (`KUL_recon_all_clinical_fullbrain`, originals kept as `mri/brainmask.cerebrum.mgz`).
+  `KUL_FWT_make_VOIs.sh` (and `_4Temp`) stop on a recon-all-clinical subject without
+  that file and say how to patch it. FWT runs on recon-all-clinical subjects made before
+  the patch must be redone, including the prep folder.
+
+### Log: scilpy version
+
+- The "Tool versions" log line (both TCKs scripts) asked whichever `python` came first on
+  PATH, so it said "scilpy not found" whenever that was not scilpy's environment. It now asks
+  the interpreter of the `scil_*` scripts themselves.
+
+### `-Q`: free-water eliminated DTI metrics
+
+- When KUL_dwiprep made them (`qa/fwe/fwe_*_reg2T1w.nii.gz`, the default since KUL_NIS
+  2026-12-16), `FW_f`, `FWE_FA`, `FWE_MD`, `FWE_AD` and `FWE_RD` are profiled with the
+  other metrics and get spokes in the spider plots. Subjects without them are unchanged.
+
+### Template scripts (`*_4Temp.sh`): fixes from the single-subject scripts
+
+- `KUL_FWT_make_TCKs_4Temp.sh` tested the wrong variable (`T1_BM_inFA_minCSF`, which it
+  never sets), so every bundle tracked in the full brain mask instead of the CSF-stripped
+  one. Now `T1_BM_inFOD_minCSF`.
+- `KUL_FWT_make_VOIs_4Temp.sh` still built the CSF mask the old way (subtract the brain
+  mask, keep -1), which left `FS_CSF_mask` nearly empty. Now the single-subject
+  construction (CSF/ventricle labels inside the binarised brain mask, eroded one pass).
+  Existing template folders keep the old mask: delete `*_T1bm_MSinFOD_minCSF.nii.gz` in
+  the prep folder to rebuild it.
+- filt1 for CST/PyT/ML: `either_end` on the last inclusion VOI (the terminus), not index
+  1 (for ML the thalamic waypoint, which emptied ML_LT/ML_RT); bundles with more than two
+  inclusion VOIs (DRT, CPCT) get `either_end` on their terminus instead of `any`.
+- A retry of an initial tracking with 10 or fewer streamlines now also re-resamples and
+  re-transforms it, instead of later steps reading the stale file.
+- ThR_S1: the PD25 thalamic ROIs (VC includes, pulvinar exclude, VIM and the other PD25
+  composites) are built for the template too (the single-subject `PD25_lab_gen`). The
+  PD25 completion marker is now `PD25_Pulvi_exc_rois_LT`, so existing template folders
+  build the new ROIs on their next run. (VCI, PulSup, RTP and VOM are only names in
+  `PD25_labels_*`; no composite is built for them, in either script.)
+- The lobes file is named with `${ses_str}` (as in the single-subject script), not `${ses}`.
+- `KUL_FWT_make_VOIs_4Temp.sh` resumes the way the single-subject script does: a
+  `<bundle>_VOIs.done` marker with fewer lines than the recipe has segments (an
+  interrupted run) is deleted and that bundle's VOIs are rebuilt, instead of tracking
+  against an incomplete set. It also waits for the background custom-VOI jobs before the
+  bundle loop.
+- `KUL_FWT_make_VOIs_4Temp.sh` warns in the log when a VOI in a segment comes out empty
+  (0 voxels), as the single-subject script does.
+- `KUL_FWT_make_VOIs_4Temp.sh` converts FreeSurfer's `brain.mgz`/`brainmask.mgz` to
+  `.nii.gz` when no `.nii.gz` exists yet. Before, a fresh FreeSurfer folder left both
+  empty and every registration failed.
+- The connectivity-fingerprint `labelconvert` uses the repo's `fs_default.txt`, not
+  MRtrix's `share/` copy.
+- DISTAL STN is warped with `-n multilabel` and the template brainstem labels with
+  `-n NearestNeighbor`, as in the single-subject script (the two were swapped).
+- `KUL_FWT_make_VOIs_4Temp.sh` no longer accepts `-t` and `-M`. They were declared but
+  never handled (and not in the usage), so they were silently ignored.
+- `KUL_FWT_make_TCKs_4Temp.sh` writes a `.trk` next to each final `.tck` for freeview.
+  The reference is `fod_template_firstvol.nii.gz`, the grid the bundles are tracked on.
+- Screenshots render the template-space bundle on the FS brain in FOD template space,
+  framed with `--target_template`, instead of the nonlinearly warped `_inMNI.tck` on the
+  UKBB-warped T1. They are also taken under `-f 0`, as in the single-subject script.
+- QQ length/curvature/TDI maps are made from the final bundle, not its 101-point
+  resample, as in the single-subject script.
+- `O*` bundles (the optic radiation chain with FBC): the RecoBundles empty-result check
+  ran twice (the second run could `mv` an already moved filt4 and end the bundle), and
+  an early `_inMNI` map
+  made the later block skip the native `fin_map`/`fin_map_mask` and log "Streamlines
+  filtering failed" for bundles that had succeeded. Both removed.
+- `KUL_FWT_make_TCKs_4Temp.sh` logs the MRtrix and scilpy versions, and its comment on
+  the FOD cutoff no longer implies the default was lowered (it is MRtrix's 0.10 unless
+  `-X` is given).
+
+### `KUL_FWT_bundle_report.py`
+
+- Lists every bundle of the run (`--expected`), also those not finished yet, with
+  its status (pending, tracking, final bundle ready, done, no final bundle, not
+  run), its streamline count, and a note when RecoBundles kept nothing and the
+  pre-RecoBundles bundle is shown.
+- `--state running`: the page reloads itself every 60 s (paused while the tab is
+  hidden; can be switched off on the page) and keeps the rendering, filter and
+  scroll position. `--state complete` at the end of the run.
+- Written to a temporary file and renamed, so a browser never reads a half-written
+  report.
+- Encoded screenshots are cached (`.bundle_report_cache.json`), so a rebuild only
+  encodes new screenshots.
+- The QQ spider pages are embedded (iframe `srcdoc`) instead of linked, so the
+  report is one self-contained file that can be sent on.
+- `KUL_FWT_make_TCKs.sh` and `KUL_FWT_make_TCKs_4Temp.sh` write the report before
+  the first bundle (all pending), after each bundle's screenshots and at the end.
+
+### `KUL_FWT_make_TCKs.sh`: SS3T-CSD FOD before an auto-discovered LoRE-SD ODF
+
+- When the dhollander FOD is SS3T-CSD (single-shell data; `SS3T-CSD_*` header tags
+  from KUL_dwiprep), it is used even if a LoRE-SD ODF was also found. `-L` (or `-U`)
+  still selects LoRE-SD.
+
+### Also in this change (earlier work, not logged before)
+
+- `KUL_FWT_make_TCKs.sh -N`: track (and compute SIFT2 and fixel metrics) on the
+  mtnormalise'd dhollander FOD (`dhollander_wmfod_norm_reg2T1w.mif`, from
+  KUL_dwiprep `-N`); stops with -W, -L or -U, or when the file is missing.
+  `KUL_FWT_make_VOIs.sh -N` checks for that file up front.
+- `KUL_FWT_make_TCKs.sh -D`: tckgen's own seed budget (1000 x -select) instead of
+  the default 10000 x -select.
+- KUL_dwiprep `-d lore_sd` alone (no dhollander FOD): VOIs and TCKs fall back to the
+  LoRE-SD ODF.
+- Screenshots: right-hemisphere bundles named `*_RT` now get `--right`, so their
+  sagittal glass view is no longer an empty outline; the `+anat_glass` PNGs
+  (identical to `_glass`) are deleted after rendering and no longer offered.
+- `KUL_FWT_make_TCKs_4Temp.sh`: an empty RecoBundles result falls back to the
+  pre-RecoBundles bundle (kept as `_failed.tck`), as in `KUL_FWT_make_TCKs.sh`;
+  the report is rebuilt after each bundle.
+- `KUL_FWT_make_VOIs_4Temp.sh`: new `-I` (FreeSurfer input already in the FOD
+  template's space: identity FOD<->FS transform, with the FOD l=0 written to UKBB
+  space as RecoBundles' starting affine needs); the multiparc atlases are looked up
+  in the `-F` folder itself rather than a non-existent `mri/` below it; typo
+  `NearesNeighbor` -> `NearestNeighbor`.
+
 ## Unreleased (2026-09-21 — filt1 enforced `either_end` on ML's thalamic waypoint, annihilating the bundle)
 
 ### The terminus was indexed, not identified

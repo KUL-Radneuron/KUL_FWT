@@ -64,6 +64,9 @@ cat <<USAGE
     Optional arguments:
 
     -n:  number of cpu for parallelisation (default is 6)
+    -N:  the mtnormalise'd dhollander FOD will be used (KUL_FWT_make_TCKs.sh -N): stop now
+         if dhollander_wmfod_norm_reg2T1w.mif is not under -d, rather than after the VOIs.
+         The VOIs themselves do not depend on the FOD, so they are the same with or without -N.
     -h:  prints help menu
 
     dMRI input overrides (for pipelines other than KUL_dwiprep):
@@ -95,6 +98,7 @@ o_flag=0
 G_flag=0
 D_flag=0
 B_flag=0
+N_flag=0
 # b_flag=0
 
 if [ "$#" -lt 1 ]; then
@@ -103,7 +107,7 @@ if [ "$#" -lt 1 ]; then
 
 else
 
-    while getopts "p:s:t:F:c:d:o:n:G:D:B:h" OPT; do
+    while getopts "p:s:F:c:d:o:n:G:D:B:Nh" OPT; do
 
         case $OPT in
         p) #participant
@@ -145,6 +149,9 @@ else
         B) # brain mask override
             B_flag=1
             subj_dwi_bm=$OPTARG
+        ;;
+        N) # the mtnormalise'd dhollander FOD will be used for tracking (TCKs -N)
+            N_flag=1
         ;;
         h) #help
             Usage >&2
@@ -501,6 +508,19 @@ function KUL_wait_all_bg_and_check {
     return $_fail
 }
 
+function KUL_PD25_wait_or_die {
+    # PD25_lab_gen's waits. Its completion marker is the existence of
+    # custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz, which a background job writes
+    # part-way through, before the last composites. A plain `wait` lost the exit codes,
+    # so a failed PD25 step went unnoticed and that marker made every later run skip
+    # the PD25 VOIs. On failure: remove the marker (so the next run rebuilds them) and stop.
+    if ! KUL_wait_all_bg_and_check; then
+        rm -f "${ROIs_d}/custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz"
+        echo "ERROR: PD25_lab_gen: a background step failed (${1}) — PD25 VOIs not marked done; see the Fail entries above" | tee -a ${prep_log2}
+        exit 1
+    fi
+}
+
 # script start here
 # part 1 of this workflow is general purpose and should be run for all bundles
 # use processing control
@@ -646,6 +666,10 @@ function PD25_lab_gen {
 
     if [[ ! ${srch_PD25Ls} ]]; then
 
+        # Its inputs (the PD25 warp, the hemisphere masks) may still be background jobs
+        # of the caller: wait for them, with their exit codes, before reading them.
+        KUL_PD25_wait_or_die "warped priors needed by PD25_lab_gen"
+
         qs=0;
 
         for hl in ${!PD25_vals_LT[@]}; do
@@ -664,7 +688,7 @@ function PD25_lab_gen {
 
             if [[ ${qs} == 0 ]]; then
 
-                wait
+                KUL_PD25_wait_or_die "separating PD25 labels"
 
             fi
 
@@ -672,7 +696,7 @@ function PD25_lab_gen {
 
         # sleep 200
 
-        wait
+        KUL_PD25_wait_or_die "separating PD25_LT labels"
 
         # unset hl
 
@@ -694,13 +718,13 @@ function PD25_lab_gen {
 
             if [[ ${qs} == 0 ]]; then
 
-                wait
+                KUL_PD25_wait_or_die "separating PD25 labels"
                 
             fi
 
         done
 
-        wait
+        KUL_PD25_wait_or_die "separating PD25_RT labels"
 
         # sleep 50
 
@@ -719,9 +743,9 @@ function PD25_lab_gen {
         VL_rois_LT=("8600" "8700" "8800" "9000" "9100" "9200" "9300" "9400" "10400" \
         "11100" "11200" "11400" "12000" "12300");
         # VIM -- the stereotactic VIM target (Schaltenbrand-Wahren ventralis
-        # intermedius). PD25_labels_* has always listed PD25_VIM_LT/RT, but no
-        # composite was ever built for it, so no VIM VOI existed on disk and the
-        # DRT recipes fall back to the much larger PD25_VL.
+        # intermedius). PD25_labels_* always listed PD25_VIM_LT/RT, but before
+        # v2 no composite was built for it; it is now (PD25_VIM_*_custom, below).
+        # The DRT recipes still use the larger PD25_VL (VLa + VLp).
         #
         # Membership, from PD25-histo-labels.csv:
         #    91  Ventro-intermedius internus (V.im.i)  -> VLp
@@ -933,7 +957,7 @@ function PD25_lab_gen {
 
         task_exec &
 
-        wait 
+        KUL_PD25_wait_or_die "building the PD25 composite VOIs"
         #################################
 
         ###
@@ -947,7 +971,13 @@ function PD25_lab_gen {
         mrcalc -force -datatype uint16 -force -nthreads 1 ${ROIs_d}/custom_VOIs/PD25_VPL_RT_custom.nii.gz ${ROIs_d}/custom_VOIs/PD25_VPM_RT_custom.nii.gz -add 0.5 -gt ${ROIs_d}/custom_VOIs/PD25_VPL_VPM_RT_custom.nii.gz && \
         mrcalc -force -datatype uint16 -force -nthreads 1 ${ROIs_d}/custom_VOIs/PD25_VA_VL_RT_custom.nii.gz ${ROIs_d}/custom_VOIs/PD25_VPL_VPM_RT_custom.nii.gz -add 0.5 -gt ${ROIs_d}/custom_VOIs/PD25_VPALPLPM_RT_custom.nii.gz"
 
-        task_exec
+        # In a subshell: task_exec's own `exit 1` would stop the script with the PD25
+        # marker (written above) still in place, and the next run would skip these.
+        if ! ( task_exec ); then
+            rm -f "${ROIs_d}/custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz"
+            echo "ERROR: PD25_lab_gen: building the PD25 VA_VL/VPL_VPM/VPALPLPM composites failed — PD25 VOIs not marked done" | tee -a ${prep_log2}
+            exit 1
+        fi
 
 
     else
@@ -965,6 +995,16 @@ if [[ -z "${subj_dwi}" ]]; then
 fi
 
 subj_fod=($(find ${d_dir} -type f -name "dhollander_wmfod_reg2T1w.mif"))
+
+# -N: tracking (KUL_FWT_make_TCKs.sh -N) will use the mtnormalise'd FOD; check it exists
+# now, not hours later
+if [[ "${N_flag}" -eq 1 ]]; then
+    subj_fod=($(find ${d_dir} -type f -name "dhollander_wmfod_norm_reg2T1w.mif"))
+    if [[ -z ${subj_fod} ]]; then
+        echo "ERROR: -N given, but no dhollander_wmfod_norm_reg2T1w.mif under ${d_dir}; run KUL_dwiprep.sh -N and KUL_dwiprep_anat.sh -N first" | tee -a ${prep_log2}
+        exit 2
+    fi
+fi
 
 subj_dt=($(find ${d_dir} -type f -name "dwi_dt_reg2T1w.mif"))
 
@@ -1030,6 +1070,73 @@ subj_FS_2009=($(find ${FS_dir} -type f -name "aparc.a2009s+aseg.mgz"))
 subj_FS_Fx=($(find ${FS_dir} -type f -name "sub-${subj}${ses_str}_Fx_aseg.mgz"))
 
 subj_FS_WMaparc=($(find ${FS_dir} -type f -name "wmparc.mgz"))
+
+# recon-all-clinical writes a cerebrum-only brainmask/brain/norm.mgz (no brainstem, no
+# cerebellum). Tracking inside it clips every bundle that runs through the brainstem or
+# cerebellum, so a subject whose mask has not been completed (KUL_NIS
+# share/fs_clinical/KUL_recon_all_clinical_finish.sh: KUL_recon_all_clinical_fullbrain,
+# run by KUL_FS_multiparc.sh / KUL_VBG_multiparc.sh / KUL_VBG.sh -P 5) is refused here.
+_fs_subj_dir=$(dirname "${FS_dir}")
+if [[ -f "${_fs_subj_dir}/scripts/recon-all-clinical.done" || -f "${_fs_subj_dir}/scripts/recon-all-clinical.log" ]] \
+   && [[ ! -f "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+    echo " ERROR: ${_fs_subj_dir} is a recon-all-clinical subject whose brainmask.mgz covers the cerebrum only." | tee -a ${prep_log2}
+    echo "        Complete it first (re-run KUL_FS_multiparc.sh or KUL_VBG_multiparc.sh on it, or source" | tee -a ${prep_log2}
+    echo "        KUL_NIS/share/fs_clinical/KUL_recon_all_clinical_finish.sh and run" | tee -a ${prep_log2}
+    echo "        KUL_recon_all_clinical_fullbrain ${_fs_subj_dir}), then run this again." | tee -a ${prep_log2}
+    exit 1
+fi
+
+# The completion above writes brainmask.cerebrum.mgz (the original masks), so its mtime is
+# when brainmask/brain/norm.mgz became whole-brain. FWT files older than that were made
+# from the cerebrum-only images, and the gates below (Part1.done, file existence) would
+# reuse them: the FS brain/mask conversions, this script's own fornix segmentation
+# (mri_cc on the clipped norm.mgz) -- these three are simply removed and remade when no FWT
+# output was built from them yet -- and, refused with the list of what to delete, the
+# FS<->template and FS<->FA registrations,
+# and the T1 brain mask and CSF-stripped tracking mask in FA space.
+if [[ -f "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+    _fs_stale_fs=()
+    _fs_stale_fwt=()
+    # made by FWT in the FS folder, and remade by it when missing
+    for _fs_f in "${FS_dir}/brain.nii.gz" "${FS_dir}/brainmask.nii.gz" \
+        "${FS_dir}/sub-${subj}${ses_str}_Fx_aseg.mgz"; do
+        if [[ -e "${_fs_f}" ]] && [[ ! "${_fs_f}" -nt "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+            _fs_stale_fs+=("${_fs_f}")
+        fi
+    done
+    # this subject's FWT output
+    for _fs_f in "${prep_d}/FS_2_UKBB_${subj}${ses_str}_Warped.nii.gz" \
+        "${prep_d}/fa_2_UKBB_vFS_${subj}${ses_str}_template.nii.gz" \
+        "${sub_T1inFA}" "${T1_brain_mask_inFA}" "${T1_BM_inFA_minCSF}" \
+        "${ROIs_d}/Part1.done"; do
+        if [[ -e "${_fs_f}" ]] && [[ ! "${_fs_f}" -nt "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+            _fs_stale_fwt+=("${_fs_f}")
+        fi
+    done
+    # a Part 1 made after the completion but from a stale Fx_aseg/brain is stale too
+    if [[ ${#_fs_stale_fs[@]} -gt 0 ]] && [[ -f "${ROIs_d}/Part1.done" ]] && [[ ${#_fs_stale_fwt[@]} -eq 0 ]]; then
+        _fs_stale_fwt+=("${ROIs_d}/Part1.done (built from the files above)")
+    fi
+    if [[ ${#_fs_stale_fwt[@]} -gt 0 ]]; then
+        echo " ERROR: these files predate the whole-brain completion of the recon-all-clinical mask" | tee -a ${prep_log2}
+        echo "        (${FS_dir}/brainmask.cerebrum.mgz), or were built from files that do, i.e. from the" | tee -a ${prep_log2}
+        echo "        cerebrum-only images:" | tee -a ${prep_log2}
+        for _fs_f in "${_fs_stale_fs[@]}" "${_fs_stale_fwt[@]}"; do
+            echo "          ${_fs_f}" | tee -a ${prep_log2}
+        done
+        echo "        Delete the files listed under ${FS_dir} (if any), and this subject's earlier FWT output" | tee -a ${prep_log2}
+        echo "        (${prep_d}, ${ROIs_d}, and the sub-${subj}${ses_str}_TCKs_prep and" | tee -a ${prep_log2}
+        echo "        sub-${subj}${ses_str}_TCKs_output folders in ${output_d}), then run KUL_FWT_make_VOIs.sh again." | tee -a ${prep_log2}
+        exit 1
+    fi
+    # Nothing of FWT's own output depends on them yet: remove them, they are remade below
+    # (brain/brainmask.nii.gz just after this, the fornix segmentation in Part 1).
+    for _fs_f in "${_fs_stale_fs[@]}"; do
+        echo " Removing ${_fs_f}: it predates the whole-brain completion of the recon-all-clinical mask; it is remade from the completed images" | tee -a ${prep_log2}
+        rm -f "${_fs_f}"
+    done
+    unset _fs_stale_fs _fs_stale_fwt _fs_f
+fi
 
 subj_FS_brain=($(find ${FS_dir} -type f -name "brain.nii.gz"))
 
@@ -1111,6 +1218,13 @@ if [[ -z ${subj_fod} ]]; then
         if [[ -z ${subj_fod} ]]; then
 
             subj_fod=($(find ${d_dir} -type f -name "*wmfod.mif"))
+
+            if [[ -z ${subj_fod} ]]; then
+
+                # KUL_dwiprep -d lore_sd on its own makes no dhollander FOD, only the LoRE-SD ODF
+                subj_fod=($(find ${d_dir} -type f -name "odf_reg2T1w.mif" -path "*/lore_sd/*"))
+
+            fi
 
             if [[ -z ${subj_fod} ]]; then
 
@@ -2548,9 +2662,14 @@ function make_VOIs {
 
         unset _voi_map
 
-        echo "${tck_list[$q]}_VOIs done" >> "${ROIs_d}/${tck_list[$q]}_VOIs.done"
+        # One line per finished segment, in the bundle's in-progress marker. The bundle
+        # loop below renames it to _VOIs.done only when every segment succeeded, so a
+        # _VOIs.done that exists is always complete (KUL_FWT_make_TCKs*.sh tracks any
+        # bundle whose marker exists).
+        echo "${tck_VOIs_2seg} done" >> "${ROIs_d}/${tck_list[$q]}_VOIs.inprogress"
     else
-        echo "ERROR: one or more background steps failed for ${tck_list[$q]} VOIs — not marking done" | tee -a ${prep_log2}
+        echo "ERROR: one or more background steps failed for ${tck_VOIs_2seg} (${tck_list[$q]} VOIs) — bundle not marked done" | tee -a ${prep_log2}
+        _voi_seg_failed=1
     fi
 
     unset z
@@ -2592,8 +2711,15 @@ declare -a srch_dotdones
 
 qs=0;
 
-# Flush all background custom VOI creation jobs before the bundle loop reads them
-wait
+# Flush all background custom VOI creation jobs before the bundle loop reads them,
+# keeping their exit codes (a plain `wait` dropped them)
+if ! KUL_wait_all_bg_and_check; then
+    echo "ERROR: a background custom VOI step failed before the bundle VOIs (see the Fail entries above) — stopping" | tee -a ${prep_log2}
+    exit 1
+fi
+
+# bundles whose VOIs could not be built; listed, and the exit code set, at the end
+voi_failed_bundles=()
 
 # for loop for tck VOIs
 
@@ -2607,10 +2733,11 @@ for q in ${!tck_list[@]}; do
 
     dotdones[$q]="${ROIs_d}/${tck_list[$q]}_VOIs.done"
 
-    # A bundle's .done marker is APPENDED to once per VOI segment (see the
-    # writer above: `echo ... >> ..._VOIs.done` inside the per-segment loop), so
-    # its mere existence proves only that the FIRST segment finished -- not the
-    # bundle. Resuming on existence alone therefore skipped bundles whose VOI
+    # A bundle's .done marker used to be APPENDED to once per VOI segment
+    # (`echo ... >> ..._VOIs.done` inside the per-segment loop), so its mere
+    # existence proved only that the FIRST segment finished -- not the bundle.
+    # (The writer now appends to _VOIs.inprogress and renames it to _VOIs.done only
+    # when every segment succeeded; this check stays for markers left by older runs.) Resuming on existence alone therefore skipped bundles whose VOI
     # set was incomplete, and KUL_FWT_make_TCKs.sh then tracked with fewer
     # includes/excludes than the recipe declares: no error, just a quietly wrong
     # bundle. Confirmed live on an interrupted run, where DRT_RT_VOIs.done
@@ -2623,11 +2750,10 @@ for q in ${!tck_list[@]}; do
     #
     # So compare the marker's line count against the number of segments the
     # recipe actually declares, and delete a short marker so the existence check
-    # below rebuilds that bundle. Deliberately done on the READER side rather
-    # than by moving the writer to a single post-loop write: the per-segment
-    # append is useful progress information, and a reader-side check also
-    # self-repairs markers already left short by runs that were interrupted
-    # before this fix existed -- which a writer-side change could not do.
+    # below rebuilds that bundle. The reader-side check self-repairs markers
+    # already left short by runs that were interrupted before the writer was
+    # fixed -- which the writer-side change alone could not do. The same check
+    # is in KUL_FWT_make_TCKs.sh, which skips (with an error) a short marker.
     #
     # Segments are counted the same way the builder below parses them: distinct
     # incs<N> indices (a segment may be declared over several lines, and excs
@@ -2668,7 +2794,8 @@ for q in ${!tck_list[@]}; do
 
             if [[ ! -f "${recipe_f}" ]]; then
 
-                echo " ${tck_list[$q]}: no recipe file found in ${track_recipes_d}, skipping VOI creation" | tee -a ${prep_log2}
+                echo " ERROR: ${tck_list[$q]}: no recipe file found in ${track_recipes_d}, skipping VOI creation" | tee -a ${prep_log2}
+                voi_failed_bundles+=("${tck_list[$q]} (no recipe)")
 
             else
 
@@ -2706,10 +2833,33 @@ for q in ${!tck_list[@]}; do
                 # Keep the count below 10: make_TCKs.sh collects these VOIs with an incs* glob,
                 # which orders lexically, so an incs10 would sort ahead of incs2 and scramble the
                 # first/last inclusion used to build the scilpy filtering string.
+                # Every segment must succeed before the bundle is marked done (see make_VOIs):
+                # segments are recorded in <bundle>_VOIs.inprogress, renamed to _VOIs.done at the end.
+                rm -f "${ROIs_d}/${bname}_VOIs.inprogress"
+                _voi_seg_failed=0
+                _voi_seg_n=0
                 for _s in "${_inc_segs[@]}" excs; do
                     eval "_n=\${#${bname}_${_s}_Ls[@]}"
-                    [[ ${_n} -gt 0 ]] && tck_VOIs_2seg="${bname}_${_s}" && make_VOIs
+                    if [[ ${_n} -gt 0 ]]; then
+                        _voi_seg_n=$((_voi_seg_n+1))
+                        tck_VOIs_2seg="${bname}_${_s}" && make_VOIs
+                    fi
                 done
+                _voi_seg_ok=0
+                if [[ -f "${ROIs_d}/${bname}_VOIs.inprogress" ]]; then
+                    _voi_seg_ok=$(wc -l < "${ROIs_d}/${bname}_VOIs.inprogress" | tr -d '[:space:]')
+                fi
+                if [[ ${_voi_seg_failed} -eq 0 ]] && [[ ${_voi_seg_n} -gt 0 ]] && [[ ${_voi_seg_ok} -eq ${_voi_seg_n} ]]; then
+                    if ! mv -f "${ROIs_d}/${bname}_VOIs.inprogress" "${dotdones[$q]}"; then
+                        echo " ERROR: ${bname}: could not write ${dotdones[$q]}" | tee -a ${prep_log2}
+                        voi_failed_bundles+=("${bname}")
+                    fi
+                else
+                    echo " ERROR: ${bname}: ${_voi_seg_ok} of ${_voi_seg_n} VOI segments built — ${bname}_VOIs.done NOT written; KUL_FWT_make_TCKs will not track this bundle" | tee -a ${prep_log2}
+                    rm -f "${ROIs_d}/${bname}_VOIs.inprogress"
+                    voi_failed_bundles+=("${bname}")
+                fi
+                unset _voi_seg_failed _voi_seg_n _voi_seg_ok
 
             fi
 
@@ -2729,11 +2879,36 @@ for q in ${!tck_list[@]}; do
 
     if [[ ${qs} == 0 ]]; then
 
-        wait
+        # make_VOIs waits for its own jobs, so normally nothing is left here; still keep
+        # the exit codes of whatever is
+        if ! KUL_wait_all_bg_and_check; then
+            echo "ERROR: a background VOI step failed (see the Fail entries above)" | tee -a ${prep_log2}
+            voi_failed_bundles+=("${tck_list[$q]} (background step)")
+        fi
 
     fi
 
 done
+
+if ! KUL_wait_all_bg_and_check; then
+    echo "ERROR: a background VOI step failed (see the Fail entries above)" | tee -a ${prep_log2}
+    voi_failed_bundles+=("(background step)")
+fi
+
+# A bundle whose VOIs failed has no _VOIs.done, so KUL_FWT_make_TCKs*.sh will not track
+# it. Say so here, and exit non-zero, instead of ending with exit 0.
+if [[ ${#voi_failed_bundles[@]} -gt 0 ]]; then
+
+    echo " ERROR: VOIs could not be built for ${#voi_failed_bundles[@]} bundle(s):" | tee -a ${prep_log2}
+    for _vfb in "${voi_failed_bundles[@]}"; do
+        echo "        ${_vfb}" | tee -a ${prep_log2}
+    done
+    echo "        These have no _VOIs.done and will not be tracked; see ${prep_log2}" | tee -a ${prep_log2}
+    exit 1
+
+fi
+
+echo " All requested bundle VOIs are ready" | tee -a ${prep_log2}
 
 
 # dotdones[$q]="${ROIs_d}/${tck_list[$q]}_VOIs.done"

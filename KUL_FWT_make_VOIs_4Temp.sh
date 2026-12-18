@@ -39,6 +39,9 @@ cat <<USAGE
     Optional arguments:
 
     -n:  number of cpu for parallelisation (default is 6)
+    -I:  the FreeSurfer input (-F) is already in the space of the FOD template (e.g. recon-all run on a T1 template built
+         with the same warps as the FOD template): use an identity FOD<->FS transform instead of registering the FOD
+         l=0 image to the FS brain (antsIntermodalityIntrasubject affine + SyN)
     -h:  prints help menu
 
 USAGE
@@ -58,6 +61,7 @@ USAGE
 p_flag=0
 s_flag=0
 F_flag=0
+I_flag=0
 c_flag=0
 d_flag=0
 o_flag=0
@@ -69,7 +73,10 @@ if [ "$#" -lt 1 ]; then
 
 else
 
-    while getopts "p:s:t:M:F:c:d:o:n:h" OPT; do
+    # -t and -M used to be declared here without a handler (and without a usage entry),
+    # so they were accepted and silently ignored; they mean nothing for template data
+    # and are gone, so passing them is now an "Invalid option" error.
+    while getopts "p:s:F:c:d:o:n:Ih" OPT; do
 
         case $OPT in
         p) #participant
@@ -99,6 +106,9 @@ else
         n) #parallel
             n_flag=1
             ncpu=$OPTARG
+        ;;
+        I) #FS already in FOD template space: identity FOD<->FS
+            I_flag=1
         ;;
         h) #help
             Usage >&2
@@ -457,6 +467,19 @@ function KUL_wait_all_bg_and_check {
     return $_fail
 }
 
+function KUL_PD25_wait_or_die {
+    # PD25_lab_gen's waits, as in KUL_FWT_make_VOIs.sh. Its completion marker is the
+    # existence of custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz, which a background
+    # job writes part-way through. A plain `wait` lost the exit codes, so a failed PD25
+    # step went unnoticed and that marker made every later run skip the PD25 VOIs. On
+    # failure: remove the marker (so the next run rebuilds them) and stop.
+    if ! KUL_wait_all_bg_and_check; then
+        rm -f "${ROIs_d}/custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz"
+        echo "ERROR: PD25_lab_gen: a background step failed (${1}) — PD25 VOIs not marked done; see the Fail entries above" | tee -a ${prep_log2}
+        exit 1
+    fi
+}
+
 # script start here
 # part 1 of this workflow is general purpose and should be run for all bundles
 # use processing control
@@ -575,30 +598,35 @@ qo=4;
 function PD25_lab_gen {
 
     PD25_labels_LT=("PD25_DM_LT" "PD25_DL_LT" "PD25_VA_LT" "PD25_VL_LT" "PD25_VPL_LT" "PD25_VPM_LT" "PD25_Pulvi_LT" \
-    "PD25_MG_LT" "PD25_RN_LT");
+    "PD25_MG_LT" "PD25_RN_LT" "PD25_VCI_LT" "PD25_VCAI1_LT" "PD25_VCAI2_LT" "PD25_VCPCE_LT" "PD25_PulSup_LT" "PD25_VIM_LT" "PD25_RTP_LT" "PD25_VOM_LT");
 
     PD25_labels_RT=("PD25_DM_RT" "PD25_DL_RT" "PD25_VA_RT" "PD25_VL_RT" "PD25_VPL_RT" "PD25_VPM_RT" "PD25_Pulvi_RT" \
-    "PD25_MG_RT" "PD25_RN_RT");
-
-    PD25_vals_RT=("37" "40" "53" "26" "28" "36" "89" \
-    "86" "87" "88" "90" "91" "92" "93" "94" "104" \
-    "111" "112" "114" "120" "123" "96" "97" "98" \
-    "115" "117" "118" "95" "113" \
-    "102" "103" "105" "106" "107" "116" "119" "68" "48");
+    "PD25_MG_RT" "PD25_RN_RT" "PD25_VCI_RT" "PD25_VCAI1_RT" "PD25_VCAI2_RT" "PD25_VCPCE_RT" "PD25_PulSup_RT" "PD25_VIM_RT" "PD25_RTP_RT" "PD25_VOM_RT");
 
     PD25_vals_LT=("3700" "4000" "5300" "2600" "2800" "3600" "8900" \
-    "8600" "8700" "8800" "9000" "9100" "9200" "9300" "9400" "10400" \
-    "11100" "11200" "11400" "12000" "12300" "9600" "9700" "9800" \
-    "11500" "11700" "11800" "9500" "11300" \
-    "10200" "10300" "10500" "10600" "10700" "11600" "11900" "6800" "4800");
+    "8600" "8700" "9500" "9600" "11300" "11500" "11600" "9400" "2400" "8100" "8800" "9000" "9100" "9200" "9300" "10400" \
+    "11100" "11200" "11400" "12000" "12300" "9700" "9800" \
+    "11700" "11800" \
+    "10200" "10300" "10500" "10600" "10700" "11900" "6800" "4800");
+
+    PD25_vals_RT=("37" "40" "53" "26" "28" "36" "89" \
+    "86" "87" "95" "96" "113" "115" "116" "94" "24" "81" "88" "90" "91" "92" "93" "104" \
+    "111" "112" "114" "120" "123" "97" "98" \
+    "117" "118" \
+    "102" "103" "105" "106" "107" "119" "68" "48");
+
 
     # this should be 36 entries per side + RNs
     # vals outnumber labels, as each nucleus (label) constitutes
     # multiple ROIs from the atlas
 
-    srch_PD25Ls=($(find ${ROIs_d}/custom_VOIs -type f | grep "PD25_VPALPLPM_RT_custom.nii.gz"))
+    srch_PD25Ls=($(find ${ROIs_d}/custom_VOIs -type f | grep "PD25_Pulvi_exc_rois_LT_custom.nii.gz"))
 
     if [[ ! ${srch_PD25Ls} ]]; then
+
+        # Its inputs (the PD25 warp, the hemisphere masks) may still be background jobs
+        # of the caller: wait for them, with their exit codes, before reading them.
+        KUL_PD25_wait_or_die "warped priors needed by PD25_lab_gen"
 
         qs=0;
 
@@ -618,7 +646,7 @@ function PD25_lab_gen {
 
             if [[ ${qs} == 0 ]]; then
 
-                wait
+                KUL_PD25_wait_or_die "separating PD25 labels"
 
             fi
 
@@ -626,7 +654,7 @@ function PD25_lab_gen {
 
         # sleep 200
 
-        wait
+        KUL_PD25_wait_or_die "separating PD25_LT labels"
 
         # unset hl
 
@@ -648,15 +676,15 @@ function PD25_lab_gen {
 
             if [[ ${qs} == 0 ]]; then
 
-                wait
+                KUL_PD25_wait_or_die "separating PD25 labels"
                 
             fi
 
         done
 
-        wait
+        KUL_PD25_wait_or_die "separating PD25_RT labels"
 
-        sleep 50
+        # sleep 50
 
         # unset hr
 
@@ -672,12 +700,38 @@ function PD25_lab_gen {
         "111" "112" "114" "120" "123");
         VL_rois_LT=("8600" "8700" "8800" "9000" "9100" "9200" "9300" "9400" "10400" \
         "11100" "11200" "11400" "12000" "12300");
+        # VIM -- the stereotactic VIM target (Schaltenbrand-Wahren ventralis
+        # intermedius). PD25_labels_* always listed PD25_VIM_LT/RT, but before
+        # v2 no composite was built for it; it is now (PD25_VIM_*_custom, below).
+        # The DRT recipes still use the larger PD25_VL (VLa + VLp).
+        #
+        # Membership, from PD25-histo-labels.csv:
+        #    91  Ventro-intermedius internus (V.im.i)  -> VLp
+        #    94  Ventro-intermedius externus (V.im.e)  -> VLp
+        #   104  Ventro-intermedius internus (V.im.i)  -> VLp
+        # 91 and 94 carry essentially all of it (157 and 248 mm3 on the right in
+        # the 1 mm atlas); 104 is a 3 mm3 sliver that vanishes once warped to
+        # dMRI resolution, kept only for completeness.
+        #
+        # Label 122 (Ventro-intermedius externus, V.im.e) is deliberately NOT
+        # included: it duplicates 94's Schaltenbrand-Wahren name but is mapped to
+        # VLa rather than VLp, is 6 mm3, and is excluded from the VL composite
+        # above. Whether it belongs here is an anatomical judgement, not an
+        # obvious omission -- add it if you decide it does.
+        #
+        # Note VIM is a strict subset of VL, which spans all 14 VLa+VLp labels.
+        VIM_rois_RT=("91" "94" "104");
+        VIM_rois_LT=("9100" "9400" "10400");
         VPL_rois_RT=("96" "97" "98" "115" "117" "118");
         VPL_rois_LT=("9600" "9700" "9800" "11500" "11700" "11800");
         VPM_rois_RT=("95" "113");
         VPM_rois_LT=("9500" "11300");
         PUL_rois_RT=("102" "103" "105" "106" "107" "116" "119");
         PUL_rois_LT=("10200" "10300" "10500" "10600" "10700" "11600" "11900");
+        VC_rois_RT=("95" "96" "113" "115");
+        VC_rois_LT=("9500" "9600" "11300" "11500");
+        Pulvi_exc_rois_RT=("116" "24" "81");
+        Pulvi_exc_rois_LT=("11600" "2400" "8100");
 
         # Isolate the thalamus from the aparc
         # We use this to refine PD25 thalamic VOIs
@@ -716,14 +770,14 @@ function PD25_lab_gen {
         task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_26_RT_custom.nii.gz ${tmpo_d}/PD25_ROI_28_RT_custom.nii.gz -add \
         ${VA_adds_RT} 0.5 -gt - | mrfilter - smooth - | maskfilter - connect -largest -connectivity - | mrcalc -force -datatype uint16 - 0.5 -gt \
         ${ROIs_d}/custom_VOIs/Thalamus_RT_FS_custom.nii.gz -mult ${ROIs_d}/custom_VOIs/PD25_VA_RT_custom.nii.gz -force"
-        task_exec
+        task_exec &
 
         VA_adds_LT=$(printf " ${tmpo_d}/PD25_ROI_%s_LT_custom.nii.gz -add"  "${VA_rois_LT[@]:2}")
 
         task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_2600_LT_custom.nii.gz ${tmpo_d}/PD25_ROI_2800_LT_custom.nii.gz -add \
         ${VA_adds_LT} 0.5 -gt - | mrfilter - smooth - | maskfilter - connect -largest -connectivity - | mrcalc -force -datatype uint16 - 0.5 -gt \
         ${ROIs_d}/custom_VOIs/Thalamus_LT_FS_custom.nii.gz -mult ${ROIs_d}/custom_VOIs/PD25_VA_LT_custom.nii.gz -force"
-        task_exec
+        task_exec &
 
         #################################
 
@@ -740,6 +794,23 @@ function PD25_lab_gen {
         task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_8600_LT_custom.nii.gz ${tmpo_d}/PD25_ROI_8700_LT_custom.nii.gz -add \
         ${VL_adds_LT} 0.5 -gt - | mrfilter - smooth - | maskfilter - connect -largest -connectivity - | mrcalc -force -datatype uint16 - 0.5 -gt \
         ${ROIs_d}/custom_VOIs/Thalamus_LT_FS_custom.nii.gz -mult ${ROIs_d}/custom_VOIs/PD25_VL_LT_custom.nii.gz -force"
+        task_exec &
+
+        #################################
+
+        # VIM
+        VIM_adds_RT=$(printf " ${tmpo_d}/PD25_ROI_%s_RT_custom.nii.gz -add"  "${VIM_rois_RT[@]:2}")
+
+        task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_91_RT_custom.nii.gz ${tmpo_d}/PD25_ROI_94_RT_custom.nii.gz -add \
+        ${VIM_adds_RT} 0.5 -gt - | mrfilter - smooth - | maskfilter - connect -largest -connectivity - | mrcalc -force -datatype uint16 - 0.5 -gt \
+        ${ROIs_d}/custom_VOIs/Thalamus_RT_FS_custom.nii.gz -mult ${ROIs_d}/custom_VOIs/PD25_VIM_RT_custom.nii.gz -force"
+        task_exec &
+
+        VIM_adds_LT=$(printf " ${tmpo_d}/PD25_ROI_%s_LT_custom.nii.gz -add"  "${VIM_rois_LT[@]:2}")
+
+        task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_9100_LT_custom.nii.gz ${tmpo_d}/PD25_ROI_9400_LT_custom.nii.gz -add \
+        ${VIM_adds_LT} 0.5 -gt - | mrfilter - smooth - | maskfilter - connect -largest -connectivity - | mrcalc -force -datatype uint16 - 0.5 -gt \
+        ${ROIs_d}/custom_VOIs/Thalamus_LT_FS_custom.nii.gz -mult ${ROIs_d}/custom_VOIs/PD25_VIM_LT_custom.nii.gz -force"
         task_exec &
 
         #################################
@@ -765,17 +836,17 @@ function PD25_lab_gen {
         task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_95_RT_custom.nii.gz ${tmpo_d}/PD25_ROI_113_RT_custom.nii.gz -add \
         0.5 -gt - | mrfilter - smooth - | maskfilter - connect -largest -connectivity - | mrcalc -force -datatype uint16 - 0.5 -gt \
         ${ROIs_d}/custom_VOIs/Thalamus_RT_FS_custom.nii.gz -mult ${ROIs_d}/custom_VOIs/PD25_VPM_RT_custom.nii.gz -force"
-        task_exec
+        task_exec &
 
         task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_9500_LT_custom.nii.gz ${tmpo_d}/PD25_ROI_11300_LT_custom.nii.gz -add \
         0.5 -gt - | mrfilter - smooth - | maskfilter - connect -largest -connectivity - | mrcalc -force -datatype uint16 - 0.5 -gt \
         ${ROIs_d}/custom_VOIs/Thalamus_LT_FS_custom.nii.gz -mult ${ROIs_d}/custom_VOIs/PD25_VPM_LT_custom.nii.gz -force"
-        task_exec
+        task_exec &
 
         #################################
 
         # Pulvi
-        # switched to -npass 2 dilation with maskfilter from mrfilter only for the pulvies
+        # switched to -npass 2 dilation with maskfilter from mriflter only for the pulvies
         PUL_adds_RT=$(printf " ${tmpo_d}/PD25_ROI_%s_RT_custom.nii.gz -add"  "${PUL_rois_RT[@]:2}")
 
         task_in="mrcalc -force -datatype uint16 -force -nthreads 1 ${tmpo_d}/PD25_ROI_102_RT_custom.nii.gz ${tmpo_d}/PD25_ROI_103_RT_custom.nii.gz -add \
@@ -811,11 +882,41 @@ function PD25_lab_gen {
         # since a single dilation pass this close to the midline can cross it.
         task_in="mrcalc -force -datatype uint16 -nthreads 1 ${tmpo_d}/PD25_ROI_48_RT_custom.nii.gz 0 -gt - | maskfilter - connect -largest -connectivity - | maskfilter - dilate -npass 1 - | mrcalc -force -datatype uint16 - ${ROIs_d}/custom_VOIs/Right_hemir_custom.nii.gz -mult \
         ${ROIs_d}/custom_VOIs/PD25_RN_RT_custom.nii.gz -force"
-        task_exec
+        task_exec &
 
         task_in="mrcalc -force -datatype uint16 -nthreads 1 ${tmpo_d}/PD25_ROI_4800_LT_custom.nii.gz 0 -gt - | maskfilter - connect -largest -connectivity - | maskfilter - dilate -npass 1 - | mrcalc -force -datatype uint16 - ${ROIs_d}/custom_VOIs/Left_hemir_custom.nii.gz -mult \
         ${ROIs_d}/custom_VOIs/PD25_RN_LT_custom.nii.gz -force"
-        task_exec
+        task_exec &
+
+        #################################
+
+        ## For the ThR_S1 (defining VC includes and Pulvi exclude - without dilation)
+
+        VC_rois_RT=("95" "96" "113" "115");
+        VC_rois_LT=("9500" "9600" "11300" "11500");
+        Pulvi_exc_rois_RT=("116");
+        Pulvi_exc_rois_LT=("11600");
+
+        task_in="mrcalc -force -datatype uint16 -nthreads 1 ${tmpo_d}/PD25_ROI_9500_LT_custom.nii.gz ${tmpo_d}/PD25_ROI_9600_LT_custom.nii.gz -add ${tmpo_d}/PD25_ROI_11300_LT_custom.nii.gz -add ${tmpo_d}/PD25_ROI_11500_LT_custom.nii.gz -add 0 -gt \
+        ${ROIs_d}/custom_VOIs/PD25_VC_rois_LT_custom.nii.gz"
+
+        task_exec &
+
+        task_in="mrcalc -force -datatype uint16 -nthreads 1 ${tmpo_d}/PD25_ROI_95_RT_custom.nii.gz ${tmpo_d}/PD25_ROI_96_RT_custom.nii.gz -add ${tmpo_d}/PD25_ROI_113_RT_custom.nii.gz -add ${tmpo_d}/PD25_ROI_115_RT_custom.nii.gz -add 0 -gt \
+        ${ROIs_d}/custom_VOIs/PD25_VC_rois_RT_custom.nii.gz"
+
+        task_exec &
+
+        task_in="mrcalc -force -datatype uint16 -nthreads 1 ${tmpo_d}/PD25_ROI_116_RT_custom.nii.gz ${tmpo_d}/PD25_ROI_24_RT_custom.nii.gz -add ${tmpo_d}/PD25_ROI_81_RT_custom.nii.gz -add 0 -gt ${ROIs_d}/custom_VOIs/PD25_Pulvi_exc_rois_RT_custom.nii.gz"
+
+        task_exec &
+
+        task_in="mrcalc -force -datatype uint16 -nthreads 1 ${tmpo_d}/PD25_ROI_11600_LT_custom.nii.gz ${tmpo_d}/PD25_ROI_2400_LT_custom.nii.gz -add ${tmpo_d}/PD25_ROI_8100_LT_custom.nii.gz -add 0 -gt ${ROIs_d}/custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz"
+
+        task_exec &
+
+        KUL_PD25_wait_or_die "building the PD25 composite VOIs"
+        #################################
 
         ###
 
@@ -828,7 +929,13 @@ function PD25_lab_gen {
         mrcalc -force -datatype uint16 -force -nthreads 1 ${ROIs_d}/custom_VOIs/PD25_VPL_RT_custom.nii.gz ${ROIs_d}/custom_VOIs/PD25_VPM_RT_custom.nii.gz -add 0.5 -gt ${ROIs_d}/custom_VOIs/PD25_VPL_VPM_RT_custom.nii.gz && \
         mrcalc -force -datatype uint16 -force -nthreads 1 ${ROIs_d}/custom_VOIs/PD25_VA_VL_RT_custom.nii.gz ${ROIs_d}/custom_VOIs/PD25_VPL_VPM_RT_custom.nii.gz -add 0.5 -gt ${ROIs_d}/custom_VOIs/PD25_VPALPLPM_RT_custom.nii.gz"
 
-        task_exec
+        # In a subshell: task_exec's own `exit 1` would stop the script with the PD25
+        # marker (written above) still in place, and the next run would skip these.
+        if ! ( task_exec ); then
+            rm -f "${ROIs_d}/custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz"
+            echo "ERROR: PD25_lab_gen: building the PD25 VA_VL/VPL_VPM/VPALPLPM composites failed — PD25 VOIs not marked done" | tee -a ${prep_log2}
+            exit 1
+        fi
 
 
     else
@@ -857,39 +964,41 @@ subj_aparc_nii="${prep_d}/sub-${subj}${ses_str}_aparc+aseg.nii.gz"
 
 subj_aseg_nii="${prep_d}/sub-${subj}${ses_str}_aseg.nii.gz"
 
-subj_LS3_mgz="${FS_dir}/mri/lausanne2018.scale3+aseg.mgz"
+# FS_dir is dirname(-F aparc+aseg.mgz), i.e. already .../mri: the multiparc outputs live
+# directly in it (same as KUL_FWT_make_VOIs.sh), not in ${FS_dir}/mri/ (which never exists).
+subj_LS3_mgz="${FS_dir}/lausanne2018.scale3+aseg.mgz"
 subj_LS3_nii="${prep_d}/sub-${subj}${ses_str}_lausanne2018_scale3.nii.gz"
-subj_bss_mgz="${FS_dir}/mri/brainstemSsLabels.mgz"
+subj_bss_mgz="${FS_dir}/brainstemSsLabels.mgz"
 subj_bss_nii="${prep_d}/sub-${subj}${ses_str}_brainstemSs.nii.gz"
-subj_hypo_mgz="${FS_dir}/mri/hypothalamic_subunits_seg.v1.mgz"
+subj_hypo_mgz="${FS_dir}/hypothalamic_subunits_seg.v1.mgz"
 subj_hypo_nii="${prep_d}/sub-${subj}${ses_str}_hypothalamic_subunits.nii.gz"
 
 # Additional multiparc outputs -- optional, found via `find` rather than assumed present
-subj_LS1_mgz=($(find ${FS_dir}/mri -type f -name "lausanne2018.scale1+aseg.mgz"))
+subj_LS1_mgz=($(find ${FS_dir} -type f -name "lausanne2018.scale1+aseg.mgz"))
 subj_LS1_nii="${prep_d}/sub-${subj}${ses_str}_lausanne2018_scale1.nii.gz"
 
-subj_LS2_mgz=($(find ${FS_dir}/mri -type f -name "lausanne2018.scale2+aseg.mgz"))
+subj_LS2_mgz=($(find ${FS_dir} -type f -name "lausanne2018.scale2+aseg.mgz"))
 subj_LS2_nii="${prep_d}/sub-${subj}${ses_str}_lausanne2018_scale2.nii.gz"
 
-subj_LS4_mgz=($(find ${FS_dir}/mri -type f -name "lausanne2018.scale4+aseg.mgz"))
+subj_LS4_mgz=($(find ${FS_dir} -type f -name "lausanne2018.scale4+aseg.mgz"))
 subj_LS4_nii="${prep_d}/sub-${subj}${ses_str}_lausanne2018_scale4.nii.gz"
 
-subj_LS5_mgz=($(find ${FS_dir}/mri -type f -name "lausanne2018.scale5+aseg.mgz"))
+subj_LS5_mgz=($(find ${FS_dir} -type f -name "lausanne2018.scale5+aseg.mgz"))
 subj_LS5_nii="${prep_d}/sub-${subj}${ses_str}_lausanne2018_scale5.nii.gz"
 
-subj_glasser_mgz=($(find ${FS_dir}/mri -type f -name "HCPMMP1+aseg.mgz"))
+subj_glasser_mgz=($(find ${FS_dir} -type f -name "HCPMMP1+aseg.mgz"))
 subj_glasser_nii="${prep_d}/sub-${subj}${ses_str}_HCPMMP1.nii.gz"
 
-subj_thal_mgz=($(find ${FS_dir}/mri -type f -name "ThalamicNuclei.FSvoxelSpace.mgz"))
+subj_thal_mgz=($(find ${FS_dir} -type f -name "ThalamicNuclei.FSvoxelSpace.mgz"))
 subj_thal_nii="${prep_d}/sub-${subj}${ses_str}_ThalamicNuclei.nii.gz"
 
-subj_hippoAmyg_LT_mgz=($(find ${FS_dir}/mri -type f -name "lh.hippoAmygLabels.FSvoxelSpace.mgz"))
+subj_hippoAmyg_LT_mgz=($(find ${FS_dir} -type f -name "lh.hippoAmygLabels.FSvoxelSpace.mgz"))
 subj_hippoAmyg_LT_nii="${prep_d}/sub-${subj}${ses_str}_hippoAmyg_LT.nii.gz"
 
-subj_hippoAmyg_RT_mgz=($(find ${FS_dir}/mri -type f -name "rh.hippoAmygLabels.FSvoxelSpace.mgz"))
+subj_hippoAmyg_RT_mgz=($(find ${FS_dir} -type f -name "rh.hippoAmygLabels.FSvoxelSpace.mgz"))
 subj_hippoAmyg_RT_nii="${prep_d}/sub-${subj}${ses_str}_hippoAmyg_RT.nii.gz"
 
-subj_FS_lobes=($(find ${FS_dir} -type f -name "sub-${subj}${ses}_lobes.mgz"))
+subj_FS_lobes=($(find ${FS_dir} -type f -name "sub-${subj}${ses_str}_lobes.mgz"))
 
 subj_FS_2009=($(find ${FS_dir} -type f -name "aparc.a2009s+aseg.mgz"))
 
@@ -897,9 +1006,95 @@ subj_FS_Fx=($(find ${FS_dir} -type f -name "sub-${subj}${ses_str}_Fx_aseg.mgz"))
 
 subj_FS_WMaparc=($(find ${FS_dir} -type f -name "wmparc.mgz"))
 
+# recon-all-clinical writes a cerebrum-only brainmask/brain/norm.mgz (no brainstem, no
+# cerebellum). Tracking inside it clips every bundle that runs through the brainstem or
+# cerebellum, so a subject whose mask has not been completed (KUL_NIS
+# share/fs_clinical/KUL_recon_all_clinical_finish.sh: KUL_recon_all_clinical_fullbrain,
+# run by KUL_FS_multiparc.sh / KUL_VBG_multiparc.sh / KUL_VBG.sh -P 5) is refused here.
+_fs_subj_dir=$(dirname "${FS_dir}")
+if [[ -f "${_fs_subj_dir}/scripts/recon-all-clinical.done" || -f "${_fs_subj_dir}/scripts/recon-all-clinical.log" ]] \
+   && [[ ! -f "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+    echo " ERROR: ${_fs_subj_dir} is a recon-all-clinical subject whose brainmask.mgz covers the cerebrum only." | tee -a ${prep_log2}
+    echo "        Complete it first (re-run KUL_FS_multiparc.sh or KUL_VBG_multiparc.sh on it, or source" | tee -a ${prep_log2}
+    echo "        KUL_NIS/share/fs_clinical/KUL_recon_all_clinical_finish.sh and run" | tee -a ${prep_log2}
+    echo "        KUL_recon_all_clinical_fullbrain ${_fs_subj_dir}), then run this again." | tee -a ${prep_log2}
+    exit 1
+fi
+
+# The completion above writes brainmask.cerebrum.mgz (the original masks), so its mtime is
+# when brainmask/brain/norm.mgz became whole-brain. FWT files older than that were made
+# from the cerebrum-only images, and the gates below (Part1.done, file existence) would
+# reuse them: the FS brain/mask conversions, this script's own fornix segmentation
+# (mri_cc on the clipped norm.mgz) -- these three are simply removed and remade when no FWT
+# output was built from them yet -- and, refused with the list of what to delete, the
+# FS<->template and FS<->FOD registrations,
+# and the T1 brain mask and CSF-stripped tracking mask in FOD space.
+if [[ -f "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+    _fs_stale_fs=()
+    _fs_stale_fwt=()
+    # made by FWT in the FS folder, and remade by it when missing
+    for _fs_f in "${FS_dir}/brain.nii.gz" "${FS_dir}/brainmask.nii.gz" \
+        "${FS_dir}/sub-${subj}${ses_str}_Fx_aseg.mgz"; do
+        if [[ -e "${_fs_f}" ]] && [[ ! "${_fs_f}" -nt "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+            _fs_stale_fs+=("${_fs_f}")
+        fi
+    done
+    # this subject's FWT output
+    for _fs_f in "${prep_d}/FS_2_UKBB_${subj}${ses_str}_Warped.nii.gz" \
+        "${prep_d}/fod_2_UKBB_vFS_${subj}${ses_str}_template.nii.gz" \
+        "${sub_T1inFOD}" "${T1_brain_mask_in_FOD}" "${T1_BM_in_FOD_minCSF}" \
+        "${ROIs_d}/Part1.done"; do
+        if [[ -e "${_fs_f}" ]] && [[ ! "${_fs_f}" -nt "${FS_dir}/brainmask.cerebrum.mgz" ]]; then
+            _fs_stale_fwt+=("${_fs_f}")
+        fi
+    done
+    # a Part 1 made after the completion but from a stale Fx_aseg/brain is stale too
+    if [[ ${#_fs_stale_fs[@]} -gt 0 ]] && [[ -f "${ROIs_d}/Part1.done" ]] && [[ ${#_fs_stale_fwt[@]} -eq 0 ]]; then
+        _fs_stale_fwt+=("${ROIs_d}/Part1.done (built from the files above)")
+    fi
+    if [[ ${#_fs_stale_fwt[@]} -gt 0 ]]; then
+        echo " ERROR: these files predate the whole-brain completion of the recon-all-clinical mask" | tee -a ${prep_log2}
+        echo "        (${FS_dir}/brainmask.cerebrum.mgz), or were built from files that do, i.e. from the" | tee -a ${prep_log2}
+        echo "        cerebrum-only images:" | tee -a ${prep_log2}
+        for _fs_f in "${_fs_stale_fs[@]}" "${_fs_stale_fwt[@]}"; do
+            echo "          ${_fs_f}" | tee -a ${prep_log2}
+        done
+        echo "        Delete the files listed under ${FS_dir} (if any), and this subject's earlier FWT output" | tee -a ${prep_log2}
+        echo "        (${prep_d}, ${ROIs_d}, and the sub-${subj}${ses_str}_TCKs_prep and" | tee -a ${prep_log2}
+        echo "        sub-${subj}${ses_str}_TCKs_output folders in ${output_d}), then run KUL_FWT_make_VOIs_4Temp.sh again." | tee -a ${prep_log2}
+        exit 1
+    fi
+    # Nothing of FWT's own output depends on them yet: remove them, they are remade below
+    # (brain/brainmask.nii.gz just after this, the fornix segmentation in Part 1).
+    for _fs_f in "${_fs_stale_fs[@]}"; do
+        echo " Removing ${_fs_f}: it predates the whole-brain completion of the recon-all-clinical mask; it is remade from the completed images" | tee -a ${prep_log2}
+        rm -f "${_fs_f}"
+    done
+    unset _fs_stale_fs _fs_stale_fwt _fs_f
+fi
+
 subj_FS_brain=($(find ${FS_dir} -type f -name "brain.nii.gz"))
 
+# FreeSurfer writes brain.mgz / brainmask.mgz, never the .nii.gz: convert them when no
+# .nii.gz exists yet, as KUL_FWT_make_VOIs.sh does, or a fresh FS directory leaves
+# subj_FS_brain/subj_FS_bm empty and every registration below fails.
+if [[ -z ${subj_FS_brain} ]]; then
+    subj_FS_brain_mgz=$(find ${FS_dir} -type f -name "brain.mgz" | head -1)
+    if [[ -n ${subj_FS_brain_mgz} ]]; then
+        subj_FS_brain="${subj_FS_brain_mgz%.mgz}.nii.gz"
+        mri_convert ${subj_FS_brain_mgz} ${subj_FS_brain}
+    fi
+fi
+
 subj_FS_bm=($(find ${FS_dir} -type f -name "brainmask.nii.gz"))
+
+if [[ -z ${subj_FS_bm} ]]; then
+    subj_FS_bm_mgz=$(find ${FS_dir} -type f -name "brainmask.mgz" | head -1)
+    if [[ -n ${subj_FS_bm_mgz} ]]; then
+        subj_FS_bm="${subj_FS_bm_mgz%.mgz}.nii.gz"
+        mri_convert ${subj_FS_bm_mgz} ${subj_FS_bm}
+    fi
+fi
 
 ##
 
@@ -989,7 +1184,7 @@ if [[ -z ${srch_pt1_done} ]]; then
 
         echo " Making FS lobes segmentation image in .mgz"  | tee -a ${prep_log2}
 
-        subj_FS_lobes="${FS_dir}/sub-${subj}${ses}_lobes.mgz"
+        subj_FS_lobes="${FS_dir}/sub-${subj}${ses_str}_lobes.mgz"
 
         task_in="mri_annotation2label --subject sub-${subj}${ses_str} --sd ${FS_dir}/../.. --hemi lh --lobesStrict lobes \
         && mri_annotation2label --subject sub-${subj}${ses_str} --sd ${FS_dir}/../.. --hemi rh --lobesStrict lobes"
@@ -1063,7 +1258,29 @@ if [[ -z ${srch_pt1_done} ]]; then
 
         if [[ ! -f "${FOD2FS_str}_template.nii.gz" ]]; then
 
-            task_in="antsIntermodalityIntrasubject.sh -d 3 -i ${temp_fod1} -r ${subj_FS_brain} -x ${subj_FS_bm} -t 3 -w ${prep_d}/FS_2_UKBB_${subj}${ses_str}_ -T ${UKBB_temp} -o ${FOD2FS_str}_"
+            if [[ ${I_flag} -eq 1 ]]; then
+
+                # -I: FS and FOD template share one space; write identity transforms under the names used below
+                echo " -I set: identity FOD<->FS transform (no antsIntermodalityIntrasubject)" | tee -a ${prep_log2}
+
+                task_in="antsApplyTransforms -d 3 -r ${subj_FS_brain} -t identity -o Linear[${FOD2FS_str}_0GenericAffine.mat] \
+                && antsApplyTransforms -d 3 -r ${subj_FS_brain} -t identity -o [${FOD2FS_str}_1InverseWarp.nii.gz,1] \
+                && cp ${FOD2FS_str}_1InverseWarp.nii.gz ${FOD2FS_str}_1Warp.nii.gz \
+                && antsApplyTransforms -d 3 -i ${temp_fod1} -r ${UKBB_temp} -n Linear \
+                -t ${prep_d}/FS_2_UKBB_${subj}${ses_str}_1Warp.nii.gz -t ${prep_d}/FS_2_UKBB_${subj}${ses_str}_0GenericAffine.mat \
+                -t ${FOD2FS_str}_1Warp.nii.gz -t ${FOD2FS_str}_0GenericAffine.mat \
+                -o ${FOD2FS_str}_template.nii.gz"
+                # ${FOD2FS_str}_template.nii.gz must be the FOD l=0 in UKBB (MNI) space, exactly as
+                # antsIntermodalityIntrasubject -w FS_2_UKBB_ -T ${UKBB_temp} writes it: MNI_2_MNI_* below
+                # (RecoBundles' starting affine) registers it to ${UKBB_temp} and must stay a small residual.
+                # Written in FS space (7 Dec), that affine absorbed the whole FS->MNI affine (~34 mm shift,
+                # 10-14% scaling) and RecoBundles returned empty bundles.
+
+            else
+
+                task_in="antsIntermodalityIntrasubject.sh -d 3 -i ${temp_fod1} -r ${subj_FS_brain} -x ${subj_FS_bm} -t 3 -w ${prep_d}/FS_2_UKBB_${subj}${ses_str}_ -T ${UKBB_temp} -o ${FOD2FS_str}_"
+
+            fi
 
             task_exec
 
@@ -1236,13 +1453,8 @@ if [[ -z ${srch_pt1_done} ]]; then
             echo " rh.hippoAmygLabels.FSvoxelSpace.mgz not found in FS directory -- skipping (only needed if a recipe references atlas HippoAmygRT)" | tee -a ${prep_log2}
         fi
 
-        # Make the CSF inverse mask for downstream atlas masking
-        task_in="mrcalc -force -datatype uint16 -nthreads ${ncpu} -force -quiet ${subj_aseg_in_FOD} 4 0 -replace - | mrcalc -force -datatype uint16 - 43 0 -replace - | mrcalc -force -datatype uint16 - 24 0 \
-        -replace - | mrcalc -force -datatype uint16 - 14 0 -replace - | mrcalc -force -datatype uint16 - 31 0 -replace - | mrcalc -force -datatype uint16 - 63 0 -replace - | mrcalc -force -datatype uint16 - 15 0 -replace 0 -gt \
-        ${T1_brain_mask_in_FOD} -sub -1 -eq 0.9 -ge ${FS_csf_mask} -force && fslmaths ${FS_csf_mask} -binv ${FS_csf_mask_binv} \
-        && mrcalc -force -datatype uint16 -nthreads ${ncpu} ${T1_brain_mask_in_FOD} ${FS_csf_mask_binv} -mult ${T1_BM_in_FOD_minCSF}"
-
-        task_exec
+        # The CSF masks and ${T1_BM_in_FOD_minCSF} are built after the Part1 gate (below),
+        # so that deleting the minCSF file rebuilds them in an existing template folder.
 
     else
 
@@ -1305,13 +1517,16 @@ if [[ -z ${srch_pt1_done} ]]; then
         task_exec &
 
         ##  DISTAL_STN
+        # Interpolators as in KUL_FWT_make_VOIs.sh (they were swapped here). Both
+        # sources are integer label maps: DISTAL_STN holds two labels (1/2, the
+        # symmetrised, dilated motor STN), TMP_BStem seven brainstem labels (1-7).
         task_in="antsApplyTransforms -d 3 -i ${DISTAL_STN} -o ${DISTAL_STN_in_FOD} -r ${temp_fod1} -t [${FOD2FS_str}_0GenericAffine.mat,1] -t ${FOD2FS_str}_1InverseWarp.nii.gz \
-        -t [${temp2subj}_0GenericAffine.mat,1] -t ${temp2subj}_1InverseWarp.nii.gz -n NearesNeighbor"
+        -t [${temp2subj}_0GenericAffine.mat,1] -t ${temp2subj}_1InverseWarp.nii.gz -n multilabel"
         task_exec &
 
         ##  TMP_Bstem
         task_in="antsApplyTransforms -d 3 -i ${TMP_BStem} -o ${TMP_BStem_in_FOD} -r ${temp_fod1} -t [${FOD2FS_str}_0GenericAffine.mat,1] -t ${FOD2FS_str}_1InverseWarp.nii.gz \
-        -t [${temp2subj}_0GenericAffine.mat,1] -t ${temp2subj}_1InverseWarp.nii.gz -n multilabel"
+        -t [${temp2subj}_0GenericAffine.mat,1] -t ${temp2subj}_1InverseWarp.nii.gz -n NearestNeighbor"
         task_exec &
 
         ## Manual VOIs
@@ -1330,8 +1545,11 @@ if [[ -z ${srch_pt1_done} ]]; then
         task_exec
 
         # this one is made for the connectivity finger printing
+        # Repo-shipped fs_default.txt, as in KUL_FWT_make_VOIs.sh, rather than MRtrix's
+        # share/ copy: the source LUT is already the repo's FreeSurferColorLUT.txt, and the
+        # pair should not depend on where (or whether) MRtrix's share/ tree is installed.
         task_in="labelconvert -force ${subj_aparc_in_FOD} ${function_path}/FreeSurferColorLUT.txt \
-        ${mrtrix_path}/share/mrtrix3/labelconvert/fs_default.txt - | mrcalc - 0 \
+        ${function_path}/fs_default.txt - | mrcalc - 0 \
         `mrcalc -force ${ROIs_d}/custom_VOIs/UKBB_in_FOD_BStem_masked.nii.gz 84 -add 84 0 -replace - ` -replace -datatype uint8 -force ${CFP_aparc_in_FOD}"
 
         task_exec
@@ -1345,8 +1563,8 @@ if [[ -z ${srch_pt1_done} ]]; then
 
         done
 
-        # use the PD25 labels function
-        PD25_lab_gen
+        # PD25_lab_gen runs after the Part1 gate (below), not here: inside this block it
+        # never ran for template folders that already had priors_warped.done/Part1.done.
 
         if KUL_wait_all_bg_and_check; then
             touch ${ROIs_d}/priors_warped.done && echo "Priors warping done" >> ${ROIs_d}/priors_warped.done
@@ -1373,6 +1591,62 @@ else
     echo " Part 1 already done, skipping" | tee -a ${prep_log2}
 
 fi
+
+# CSF mask, its inverse and the CSF-stripped brain mask (the tracking mask of
+# KUL_FWT_make_TCKs_4Temp.sh). Outside the Part1 gate and guarded by the file itself, so
+# that deleting ${T1_BM_in_FOD_minCSF} in an existing template folder rebuilds it (inside
+# the gate it never did, and TCKs fell back to the full brain mask).
+# Same construction as KUL_FWT_make_VOIs.sh (see the long comment there): the old
+# "strip CSF labels, subtract the brain mask, keep -1" assumed a brain mask of
+# exactly 1 inside, which the warped mask is not, so FS_CSF_mask came out nearly
+# empty and minCSF was the whole brain. Now: union of the CSF/ventricle labels
+# inside the binarised brain mask, eroded one pass (a voxel of margin for tckgen
+# -mask at the sulcal GM/CSF border), then removed from the binarised brain mask.
+if [[ ! -f ${T1_BM_in_FOD_minCSF} ]]; then
+
+    if [[ ! -f ${subj_aseg_in_FOD} ]] || [[ ! -f ${T1_brain_mask_in_FOD} ]]; then
+
+        echo " ERROR: cannot build ${T1_BM_in_FOD_minCSF}: ${subj_aseg_in_FOD} or ${T1_brain_mask_in_FOD} is missing. Delete ${ROIs_d}/Part1.done and run this again to rebuild the prep folder." | tee -a ${prep_log2}
+        exit 1
+
+    fi
+
+    echo "Making the CSF mask and the CSF-stripped brain mask in FOD template space" | tee -a ${prep_log2}
+
+    task_in="mrcalc -force -datatype uint16 -nthreads ${ncpu} -quiet \
+    ${subj_aseg_in_FOD} 4 -eq ${subj_aseg_in_FOD} 43 -eq -add ${subj_aseg_in_FOD} 14 -eq -add ${subj_aseg_in_FOD} 15 -eq -add \
+    ${subj_aseg_in_FOD} 24 -eq -add ${subj_aseg_in_FOD} 31 -eq -add ${subj_aseg_in_FOD} 63 -eq -add 0 -gt \
+    ${T1_brain_mask_in_FOD} 0 -gt -mult - | maskfilter - erode ${FS_csf_mask} -npass 1 -force -nthreads ${ncpu} \
+    && fslmaths ${FS_csf_mask} -binv ${FS_csf_mask_binv} \
+    && mrcalc -force -datatype uint16 -nthreads ${ncpu} ${T1_brain_mask_in_FOD} 0 -gt ${FS_csf_mask_binv} -mult ${T1_BM_in_FOD_minCSF}"
+
+    task_exec
+
+fi
+
+# PD25 thalamic VOIs (VC includes, pulvinar exclude, VIM and the other composites).
+# Outside the Part1 gate: PD25_lab_gen has its own completion marker, and inside the gate
+# it never ran for template folders that already had Part1.done, so they never got the
+# ROIs added later. Its inputs come from Part1; check them before 80-odd mrcalc calls fail.
+if [[ ! -f "${ROIs_d}/custom_VOIs/PD25_Pulvi_exc_rois_LT_custom.nii.gz" ]]; then
+
+    for _pd25_in in "${PD25_in_FOD}" "${FS_csf_mask_binv}" "${subj_aparc_in_FOD}" \
+        "${ROIs_d}/custom_VOIs/Left_hemir_custom.nii.gz" "${ROIs_d}/custom_VOIs/Right_hemir_custom.nii.gz"; do
+
+        if [[ ! -f "${_pd25_in}" ]]; then
+
+            echo " ERROR: cannot build the PD25 VOIs: ${_pd25_in} is missing. Delete ${ROIs_d}/priors_warped.done and ${ROIs_d}/Part1.done and run this again." | tee -a ${prep_log2}
+            exit 1
+
+        fi
+
+    done
+
+    unset _pd25_in
+
+fi
+
+PD25_lab_gen
 
 # this is for scil_reco_bundles
 if [[ ! -f "${prep_d}/MNI_2_MNI_${subj}${ses_str}_Warped.nii.gz" ]]; then
@@ -2068,7 +2342,7 @@ function make_VOIs {
 
             *)
                 # See KUL_FWT_make_VOIs.sh's equivalent branch for the full rationale.
-                _generic_mgz=($(find ${FS_dir}/mri -type f -name "${Vs_As[$z]}.mgz"))
+                _generic_mgz=($(find ${FS_dir} -type f -name "${Vs_As[$z]}.mgz"))
 
                 if [[ -n ${_generic_mgz} ]]; then
 
@@ -2077,7 +2351,7 @@ function make_VOIs {
 
                     if [[ ! -f ${_generic_inFOD} ]]; then
 
-                        echo " ${Vs_Ls[$z]}: atlas token '${Vs_As[$z]}' not hardcoded -- found ${_generic_mgz} in ${FS_dir}/mri, warping generically" | tee -a ${prep_log2}
+                        echo " ${Vs_Ls[$z]}: atlas token '${Vs_As[$z]}' not hardcoded -- found ${_generic_mgz} in ${FS_dir}, warping generically" | tee -a ${prep_log2}
 
                         task_in="mri_convert ${_generic_mgz} ${_generic_nii} && antsApplyTransforms -d 3 -i ${_generic_nii} -o ${_generic_inFOD} -r ${temp_fod1} -t [${FOD2FS_str}_0GenericAffine.mat,1] -t ${FOD2FS_str}_1InverseWarp.nii.gz -n multilabel"
 
@@ -2089,7 +2363,7 @@ function make_VOIs {
 
                 else
 
-                    echo " ERROR: ${Vs_Ls[$z]} has unrecognized atlas token '${Vs_As[$z]}' in ${recipe_f}, and no ${Vs_As[$z]}.mgz found in ${FS_dir}/mri either -- fix the recipe, or add ${Vs_As[$z]}.mgz to the FreeSurfer directory" | tee -a ${prep_log2}
+                    echo " ERROR: ${Vs_Ls[$z]} has unrecognized atlas token '${Vs_As[$z]}' in ${recipe_f}, and no ${Vs_As[$z]}.mgz found in ${FS_dir} either -- fix the recipe, or add ${Vs_As[$z]}.mgz to the FreeSurfer directory" | tee -a ${prep_log2}
                     exit 2
 
                 fi
@@ -2194,9 +2468,47 @@ function make_VOIs {
     # echo "${Vs_nms_other_str[@]}" > ${VOIs_LUT}
 
     if KUL_wait_all_bg_and_check; then
-        echo "${tck_list[$q]}_VOIs done" >> "${ROIs_d}/${tck_list[$q]}_VOIs.done"
+
+        # Empty-VOI check, as in KUL_FWT_make_VOIs.sh (see there for the real cases it
+        # caught). Constituent VOI z was scaled to z+1 in _map.nii.gz, so a count of 0 for
+        # that value means the VOI contributed nothing: its label is absent from the atlas
+        # its token dispatched to, and the merged segment silently lost a constraint. Warn
+        # rather than fail: a VOI fully covered by an earlier entry in the same segment
+        # also reads as 0 here, since earlier entries win the -replace chain.
+        _voi_map="${VOIs_dir}/${tck_VOIs_2seg}_map.nii.gz"
+
+        if [[ -f "${_voi_map}" ]]; then
+
+            for _vz in ${!Vs_Ls[@]}; do
+
+                ((_vv=${_vz}+1))
+
+                _vc=$(mrcalc -quiet -force "${_voi_map}" ${_vv} -eq - 2>/dev/null | mrstats - -output count -ignorezero -quiet 2>/dev/null)
+
+                [[ -z "${_vc}" ]] && _vc=0
+
+                if [[ ${_vc} -eq 0 ]]; then
+
+                    echo " WARNING: ${tck_VOIs_2seg} — VOI ${Vs_Ls[$_vz]} (label ${Vs_Is[$_vz]}) is EMPTY, 0 voxels" | tee -a ${prep_log2}
+
+                fi
+
+            done
+
+            unset _vz _vv _vc
+
+        fi
+
+        unset _voi_map
+
+        # One line per finished segment, in the bundle's in-progress marker. The bundle
+        # loop below renames it to _VOIs.done only when every segment succeeded, so a
+        # _VOIs.done that exists is always complete (KUL_FWT_make_TCKs*.sh tracks any
+        # bundle whose marker exists).
+        echo "${tck_VOIs_2seg} done" >> "${ROIs_d}/${tck_list[$q]}_VOIs.inprogress"
     else
-        echo "ERROR: one or more background steps failed for ${tck_list[$q]} VOIs — not marking done" | tee -a ${prep_log2}
+        echo "ERROR: one or more background steps failed for ${tck_VOIs_2seg} (${tck_list[$q]} VOIs) — bundle not marked done" | tee -a ${prep_log2}
+        _voi_seg_failed=1
     fi
 
     unset z
@@ -2238,6 +2550,16 @@ declare -a srch_dotdones
 
 qs=0;
 
+# Flush all background custom VOI creation jobs before the bundle loop reads them,
+# keeping their exit codes (a plain `wait` dropped them)
+if ! KUL_wait_all_bg_and_check; then
+    echo "ERROR: a background custom VOI step failed before the bundle VOIs (see the Fail entries above) — stopping" | tee -a ${prep_log2}
+    exit 1
+fi
+
+# bundles whose VOIs could not be built; listed, and the exit code set, at the end
+voi_failed_bundles=()
+
 # for loop for tck VOIs
 
 for q in ${!tck_list[@]}; do
@@ -2249,6 +2571,34 @@ for q in ${!tck_list[@]}; do
     ((qs=${qs}%${qo}))
 
     dotdones[$q]="${ROIs_d}/${tck_list[$q]}_VOIs.done"
+
+    # A bundle's .done marker used to be APPENDED to once per VOI segment, so its mere
+    # existence only proved the FIRST segment finished (the writer now renames a complete
+    # _VOIs.inprogress to _VOIs.done; this check stays for markers left by older runs). Resuming on existence alone skipped bundles
+    # whose VOI set was incomplete, and KUL_FWT_make_TCKs_4Temp.sh then tracked with
+    # fewer includes/excludes than the recipe declares. Same reader-side check as
+    # KUL_FWT_make_VOIs.sh (see there for the full reasoning): compare the marker's line
+    # count with the number of segments the recipe declares (distinct incs<N> indices,
+    # plus one for excs) and delete a short marker so the existence check below rebuilds
+    # that bundle. This also repairs markers left short by older interrupted runs.
+    _dd_recipe="${function_path}/track_recipes_v2/${tck_list[$q]}.txt"
+    _dd_exp=0
+    _dd_have=0
+    if [[ -f "${_dd_recipe}" ]]; then
+        _dd_exp=$(grep -oE '^[[:space:]]*incs[0-9]+' "${_dd_recipe}" \
+                  | sed 's/[[:space:]]//g' | sort -u | wc -l)
+        grep -qE '^[[:space:]]*excs' "${_dd_recipe}" && ((_dd_exp++))
+    fi
+    if [[ -f "${dotdones[$q]}" ]]; then
+        _dd_have=$(wc -l < "${dotdones[$q]}" 2>/dev/null | tr -d '[:space:]')
+        [[ -z "${_dd_have}" ]] && _dd_have=0
+    fi
+    if [[ ${_dd_exp} -gt 0 ]] && [[ ${_dd_have} -gt 0 ]] && [[ ${_dd_have} -lt ${_dd_exp} ]]; then
+        echo " WARNING: ${tck_list[$q]}: VOI marker records ${_dd_have}/${_dd_exp} segments -- a previous run was interrupted part-way. Rebuilding its VOIs rather than tracking against an incomplete set." | tee -a ${prep_log2}
+        rm -f "${dotdones[$q]}"
+    fi
+    unset _dd_recipe _dd_exp _dd_have
+
     srch_dotdones[$q]=$(find ${ROIs_d} -not -path '*/\.*' -type f | grep "${tck_list[$q]}_VOIs.done")
 
     if [[ -z ${srch_dotdones[$q]} ]]; then
@@ -2265,7 +2615,8 @@ for q in ${!tck_list[@]}; do
 
             if [[ ! -f "${recipe_f}" ]]; then
 
-                echo " ${tck_list[$q]}: no recipe file found in ${track_recipes_d}, skipping VOI creation" | tee -a ${prep_log2}
+                echo " ERROR: ${tck_list[$q]}: no recipe file found in ${track_recipes_d}, skipping VOI creation" | tee -a ${prep_log2}
+                voi_failed_bundles+=("${tck_list[$q]} (no recipe)")
 
             else
 
@@ -2297,10 +2648,33 @@ for q in ${!tck_list[@]}; do
                 done < "${recipe_f}"
 
                 # Call make_VOIs for each segment present in the recipe, in numerical order.
+                # Every segment must succeed before the bundle is marked done (see make_VOIs):
+                # segments are recorded in <bundle>_VOIs.inprogress, renamed to _VOIs.done at the end.
+                rm -f "${ROIs_d}/${bname}_VOIs.inprogress"
+                _voi_seg_failed=0
+                _voi_seg_n=0
                 for _s in "${_inc_segs[@]}" excs; do
                     eval "_n=\${#${bname}_${_s}_Ls[@]}"
-                    [[ ${_n} -gt 0 ]] && tck_VOIs_2seg="${bname}_${_s}" && make_VOIs
+                    if [[ ${_n} -gt 0 ]]; then
+                        _voi_seg_n=$((_voi_seg_n+1))
+                        tck_VOIs_2seg="${bname}_${_s}" && make_VOIs
+                    fi
                 done
+                _voi_seg_ok=0
+                if [[ -f "${ROIs_d}/${bname}_VOIs.inprogress" ]]; then
+                    _voi_seg_ok=$(wc -l < "${ROIs_d}/${bname}_VOIs.inprogress" | tr -d '[:space:]')
+                fi
+                if [[ ${_voi_seg_failed} -eq 0 ]] && [[ ${_voi_seg_n} -gt 0 ]] && [[ ${_voi_seg_ok} -eq ${_voi_seg_n} ]]; then
+                    if ! mv -f "${ROIs_d}/${bname}_VOIs.inprogress" "${dotdones[$q]}"; then
+                        echo " ERROR: ${bname}: could not write ${dotdones[$q]}" | tee -a ${prep_log2}
+                        voi_failed_bundles+=("${bname}")
+                    fi
+                else
+                    echo " ERROR: ${bname}: ${_voi_seg_ok} of ${_voi_seg_n} VOI segments built — ${bname}_VOIs.done NOT written; KUL_FWT_make_TCKs will not track this bundle" | tee -a ${prep_log2}
+                    rm -f "${ROIs_d}/${bname}_VOIs.inprogress"
+                    voi_failed_bundles+=("${bname}")
+                fi
+                unset _voi_seg_failed _voi_seg_n _voi_seg_ok
 
             fi
 
@@ -2320,11 +2694,36 @@ for q in ${!tck_list[@]}; do
 
     if [[ ${qs} == 0 ]]; then
 
-        wait
+        # make_VOIs waits for its own jobs, so normally nothing is left here; still keep
+        # the exit codes of whatever is
+        if ! KUL_wait_all_bg_and_check; then
+            echo "ERROR: a background VOI step failed (see the Fail entries above)" | tee -a ${prep_log2}
+            voi_failed_bundles+=("${tck_list[$q]} (background step)")
+        fi
 
     fi
 
 done
+
+if ! KUL_wait_all_bg_and_check; then
+    echo "ERROR: a background VOI step failed (see the Fail entries above)" | tee -a ${prep_log2}
+    voi_failed_bundles+=("(background step)")
+fi
+
+# A bundle whose VOIs failed has no _VOIs.done, so KUL_FWT_make_TCKs*.sh will not track
+# it. Say so here, and exit non-zero, instead of ending with exit 0.
+if [[ ${#voi_failed_bundles[@]} -gt 0 ]]; then
+
+    echo " ERROR: VOIs could not be built for ${#voi_failed_bundles[@]} bundle(s):" | tee -a ${prep_log2}
+    for _vfb in "${voi_failed_bundles[@]}"; do
+        echo "        ${_vfb}" | tee -a ${prep_log2}
+    done
+    echo "        These have no _VOIs.done and will not be tracked; see ${prep_log2}" | tee -a ${prep_log2}
+    exit 1
+
+fi
+
+echo " All requested bundle VOIs are ready" | tee -a ${prep_log2}
 
 
 # dotdones[$q]="${ROIs_d}/${tck_list[$q]}_VOIs.done"

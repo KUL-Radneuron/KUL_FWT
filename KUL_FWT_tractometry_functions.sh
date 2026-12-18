@@ -126,7 +126,9 @@ function KUL_FWT_run_tractometry {
         local out_txt="${TCK_out}/QQ/sub-${subj}${ses_str}_${metrics[$met]}_scores_${TCK_2_make}.txt"
         local out_pdf="${TCK_out}/QQ/sub-${subj}${ses_str}_${metrics[$met]}_scores_${TCK_2_make}_plot.pdf"
         local plot_title="sub-${subj}${ses_str}_${TCK_2_make}_${metrics[$met]}"
-        task_in="KUL_FWT_buan_profile.py ${tck_rs1_innat} ${tractometry_reference_nii} ${scalars[$met]} \
+        # interpreter and path chosen by the calling KUL_FWT_make_TCKs*.sh (KUL_FWT_py, checked
+        # for the modules at startup), not whichever python3 the #! line finds on PATH
+        task_in="${KUL_FWT_py:-python3} ${function_path}/KUL_FWT_buan_profile.py ${tck_rs1_innat} ${tractometry_reference_nii} ${scalars[$met]} \
             ${metrics[$met]} ${out_txt} --n-points 20 --orient-by-tck ${tck_filt5_centroid1} \
             --plot-pdf ${out_pdf} --plot-title ${plot_title}"
         task_exec &

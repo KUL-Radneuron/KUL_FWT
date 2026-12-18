@@ -94,6 +94,12 @@ cat <<USAGE
          has a fixed total seed budget and will not retry indefinitely to hit -select,
          so a bundle may come back under target even if otherwise trackable. Without
          -Y, behavior is unchanged (-seed_voxels, proportional).
+    -D:  opt-in: tckgen's stock seeding budget. Drops -seeds from every bundle-specific
+         tckgen call, so tckgen stops after its own default of 1000 x -select seeds.
+         Without -D the script's default is kept: -seeds 10000 x -select (exhaustive,
+         10x tckgen's own headroom). With -D a hard bundle can come back under its
+         target count sooner; check the fin streamline counts. Whole-brain tckgen
+         (-T 2/3) is unaffected (it never passed -seeds).
     -M:  EXPERIMENTAL opt-in: exclude the outermost N-voxel rind from tckgen's tracking
          -mask (N = the argument, e.g. -M 1 or -M 2), for -T 1/4/5 only (-T 2/3 track a
          separate whole-brain substrate and are untouched). Built by eroding the whole
@@ -108,7 +114,8 @@ cat <<USAGE
          Applies to every tckgen this script runs, bundle-specific and whole-brain
          alike. Unlike the built-in default it is honoured whatever the algorithm --
          you get a warning, not a silent override, if the scale looks wrong for the
-         algorithm chosen. Without -X, the script's own default is used.
+         algorithm chosen. Without -X: 0.05 for -T 4 (ACT-like), otherwise MRtrix's
+         default (0.10; -T 3 uses -act, where MRtrix halves it to 0.05 itself).
     -n:  Number of cpu for parallelisation (default is 6)
     -h:  Prints help menu
 
@@ -141,6 +148,7 @@ K_flag=0
 O_flag=0
 Z_flag=0
 Y_flag=0
+D_flag=0
 M_flag=0
 M_val=""
 step_val=""
@@ -155,7 +163,7 @@ if [ "$#" -lt 1 ]; then
 
 else
 
-    while getopts "p:s:T:F:c:d:o:a:n:f:hQSRKOZ:YM:X:" OPT; do
+    while getopts "p:s:T:F:c:d:o:a:n:f:hQSRKOZ:YDM:X:" OPT; do
 
         case $OPT in
         p) #participant
@@ -185,6 +193,8 @@ else
         a) #algorithm flag
             a_flag=1
             algo_f=$OPTARG
+            # the usage text says SD_STREAM; the code (and tckgen's own spelling) is SD_Stream
+            [[ "${algo_f^^}" == "SD_STREAM" ]] && algo_f="SD_Stream"
         ;;
         f) #filtering flag
             filt_fl1=1
@@ -221,6 +231,11 @@ else
         Y) # opt-in: tckgen -seed_random_per_voxel instead of -seed_voxels, per-VOI n
            # weighted inversely to voxel count. See KUL_FWT_make_TCKs.sh's -Y.
             Y_flag=1
+        ;;
+        D) # opt-in: drop -seeds from the bundle-specific tckgen calls, i.e. use
+           # tckgen's stock 1000 x -select seed budget instead of this script's
+           # exhaustive 10000 x -select default (seeds_cap). Without -D, unchanged.
+            D_flag=1
         ;;
         M) # opt-in: exclude the outermost N-voxel rind (N = OPTARG) from the tckgen
            # tracking mask, for -T 1/4/5 only. See KUL_FWT_make_TCKs.sh's -M.
@@ -468,6 +483,10 @@ else
 
 fi
 
+# The run's main log. prep_log2 is switched to each bundle's own log as the bundle is
+# dispatched, so messages that belong to the whole run use this one.
+prep_log_main="${prep_log2}"
+
 # deal with tracking algorithm
 
 if [[ "$T_app" -eq 0 ]]; then
@@ -576,6 +595,12 @@ case ${filt_fl2} in
 
 esac
 
+# RecoBundles (scil_tractogram_segment_with_recobundles) starts from a random state; without a seed
+# a rerun on the same data keeps a different set of streamlines (the final DRT varied from 772 to
+# 1131 streamlines over six identical runs). A fixed seed makes the final bundle reproducible.
+# The bootstrap RecoBundles of the -R chain uses its run index instead, so the runs still differ.
+reco_seed=0
+
 # Left empty at level 0, where no filtering runs and Alfa is never set.
 if [[ -n "${Alfa}" ]]; then
 
@@ -621,6 +646,7 @@ echo $processId
 
 echo "KUL_FWT_make_TCKs_4Temp.sh @ ${d} with parent pid $$ and process pid $BASHPID " | tee -a ${prep_log2}
 echo "Inputs are -p  sub-${subj} -s ses-${ses} -c  ${conf_f} -d ${d_dir}  -F ${FS_dir} " | tee -a ${prep_log2}
+echo "Tool versions: $(mrconvert --version 2>&1 | head -1) | scilpy $(_scil=$(command -v scil_tractogram_filter_by_roi) && "$(head -1 "$_scil" | sed 's/^#!//')" -c 'import scilpy, importlib.metadata as m; print(m.version("scilpy"))' 2>/dev/null || echo 'not found')" | tee -a ${prep_log2}
 
 # read the config file
 # if a hash is found this cell is populated with ##
@@ -669,6 +695,67 @@ done
 
 echo "You have asked to segment the following bundles from whole brain TCK ${tck_list[@]}" | tee -a ${prep_log2}
 
+# Python for the KUL_FWT_*.py helpers. They used to run through their `#!/usr/bin/env
+# python3` line, i.e. whichever python3 is first on PATH, which need not have the modules
+# they import: the per-bundle spider plot then failed quietly into the bundle log, and the
+# end-of-run one failed the whole run after hours of tracking. So pick the interpreter
+# here, before any tracking, and stop now if none has what this run will need.
+# KUL_PYTHON, if set, is the only candidate; otherwise the first of: python3 on PATH, the
+# interpreter of the scil_* scripts, the scilpy conda env, FreeSurfer's fspython.
+function KUL_FWT_find_python {
+
+    local _mods="$1" _c _scil
+    local -a _cands=()
+
+    if [[ -n "${KUL_PYTHON}" ]]; then
+        _cands=("${KUL_PYTHON}")
+    else
+        _cands=("$(command -v python3)")
+        _scil=$(command -v scil_tractogram_filter_by_roi) && _cands+=("$(head -1 "${_scil}" | sed 's/^#![[:space:]]*//')")
+        _cands+=("/opt/kul_software/miniforge3/envs/scilpy/bin/python" "$(command -v fspython)")
+    fi
+
+    for _c in "${_cands[@]}"; do
+        [[ -n "${_c}" ]] && [[ -x "${_c}" ]] || continue
+        if "${_c}" -c "import ${_mods}" >/dev/null 2>&1; then
+            echo "${_c}"
+            return 0
+        fi
+    done
+
+    echo "${_cands[*]}"
+    return 1
+
+}
+
+# modules per helper, for what this run will call
+#   KUL_FWT_reject_outliers.py (filtering): numpy dipy scilpy
+#   KUL_FWT_FBC_4TCKs.py (filtering, O* bundles): nibabel scipy dipy
+#   KUL_FWT_buan_profile.py, KUL_FWT_plot_bundle_connectivity.py, KUL_FWT_bundle_spider_plot.py (-Q):
+#       numpy nibabel dipy matplotlib scipy
+#   KUL_FWT_bundle_report.py, KUL_FWT_SCs_TCKs.py (-S): PIL numpy nibabel dipy matplotlib nilearn
+_fwt_py_mods="numpy"
+if [[ ! ${filt_fl2} == 0 ]]; then
+    _fwt_py_mods+=",nibabel,scipy,dipy,scilpy"
+fi
+if [[ "${Q_flag}" -eq 1 ]]; then
+    _fwt_py_mods+=",nibabel,scipy,dipy,matplotlib"
+fi
+if [[ "${S_flag}" -eq 1 ]]; then
+    _fwt_py_mods+=",PIL,nibabel,dipy,matplotlib,nilearn"
+fi
+
+if ! KUL_FWT_py=$(KUL_FWT_find_python "${_fwt_py_mods}"); then
+
+    echo " ERROR: no Python interpreter has the modules this run needs (${_fwt_py_mods//,/ })." | tee -a ${prep_log2}
+    echo "        Tried: ${KUL_FWT_py}" | tee -a ${prep_log2}
+    echo "        Set KUL_PYTHON to a python that has them (e.g. the scilpy env's) and run this again." | tee -a ${prep_log2}
+    exit 2
+
+fi
+
+echo "Python for the KUL_FWT helpers: ${KUL_FWT_py} (has ${_fwt_py_mods//,/ })" | tee -a ${prep_log2}
+
 # tckgen renamed -seed_image to -seed_voxels (mrtrix3 dev commit ca77f843d, Oct 2025).
 # The dev branch's git-describe numbering isn't stable/comparable across installs
 # (different clones report against different reachable tags, e.g. "3.0.8-2097-g..."
@@ -689,7 +776,10 @@ fi
 # static once-computed split, which pinned every bundle (incl. the last few
 # large/slow ones) to whatever thread count it started with, leaving cores
 # idle near the end of the run.
-n_bundles_total=${#tck_list[@]}
+n_bundles_total=0  # real bundles only: comment rows of the tracks list are stored as "none"
+for _b in "${tck_list[@]}"; do if [[ "${_b}" != "none" ]]; then n_bundles_total=$((n_bundles_total + 1)); fi; done
+# every bundle of this run, for the HTML report's progress view (KUL_FWT_bundle_report.py --expected)
+fwt_report_expected=$(IFS=,; echo "${tck_list[*]}")
 # Concurrency is capped FIRST and the thread split derived from it, not the
 # other way round. The old order (8-thread floor -> ncpu/8 concurrent bundles)
 # meant a heavy bundle -- e.g. one asking for 10k streamlines -- could sit on
@@ -732,7 +822,26 @@ function KUL_throttle {
 # running at each dispatch point (not a static one-time split). Called once
 # from each of the two mutually-exclusive T_app branches below; encapsulates
 # the entire loop body so each call site is a single line.
+# bundles that failed or could not be tracked (filled by KUL_dispatch_bundles), and the
+# background PID -> bundle map it uses to collect each bundle's exit status
+fwt_failed_bundles=()
+fwt_post_failed=()
+declare -A bundle_pids=()
+
 function KUL_dispatch_bundles {
+
+    # The HTML report from the start, with every bundle listed as pending; it is
+    # rebuilt after each bundle's screenshots and once more at the end, and an
+    # open browser tab reloads itself while the run is going.
+    if [[ "${S_flag}" -eq 1 ]] && [[ -f "${function_path}/KUL_FWT_bundle_report.py" ]]; then
+        mkdir -p "${TCKs_outd}"
+        (
+            flock -w 120 203 || exit 0
+            "${KUL_FWT_py}" "${function_path}/KUL_FWT_bundle_report.py" "${TCKs_outd}" "${subj}" "${ses_str}" \
+                --expected "${fwt_report_expected}" --state running
+        ) 203>"${TCKs_outd}/.bundle_report.lock" >> ${prep_log2} 2>&1 \
+            || echo "WARNING: the initial bundle report could not be written (see the lines above in ${prep_log2})" | tee -a ${prep_log2}
+    fi
 
     # pass 1: which indices are runnable (VOIs .done marker present)? Same
     # check as before, just split out of the dispatch step so we can sort
@@ -741,13 +850,41 @@ function KUL_dispatch_bundles {
     declare -a srch_dotdones
     declare -a runnable_idx=()
 
+    # A bundle is runnable only if its marker is complete: one line per VOI segment
+    # the recipe declares, counted as in KUL_FWT_make_VOIs_4Temp.sh (distinct incs<N> indices,
+    # plus one for excs). A short marker (left by an older or interrupted VOIs run)
+    # meant tracking with whichever incs*/excs files happened to exist, i.e. with
+    # fewer constraints than the recipe. Requested bundles with no or a short marker
+    # are reported as failed, here and in the summary at the end of the run.
     for q in ${!tck_list[@]}; do
+        [[ "${tck_list[$q]}" == "none" ]] && continue
         dotdones[$q]="${ROIs_d}/${tck_list[$q]}_VOIs.done"
-        srch_dotdones[$q]=$(find ${ROIs_d} -not -path '*/\.*' -type f | grep "${tck_list[$q]}_VOIs.done")
-        if [[ ! -z ${srch_dotdones[$q]} ]]; then
-            runnable_idx+=("$q")
+        if [[ ! -f "${dotdones[$q]}" ]]; then
+            echo " ERROR: ${tck_list[$q]}: no ${dotdones[$q]} (its VOIs were not built, see the KUL_FWT_make_VOIs_4Temp.sh log) — not tracking it" | tee -a ${prep_log2}
+            fwt_failed_bundles+=("${tck_list[$q]} (no VOIs)")
+            continue
         fi
+        _dd_recipe="${function_path}/track_recipes_v2/${tck_list[$q]}.txt"
+        _dd_exp=0
+        if [[ -f "${_dd_recipe}" ]]; then
+            _dd_exp=$(grep -oE '^[[:space:]]*incs[0-9]+' "${_dd_recipe}" \
+                      | sed 's/[[:space:]]//g' | sort -u | wc -l)
+            grep -qE '^[[:space:]]*excs' "${_dd_recipe}" && _dd_exp=$((_dd_exp+1))
+        fi
+        _dd_have=$(wc -l < "${dotdones[$q]}" 2>/dev/null | tr -d '[:space:]')
+        [[ -z "${_dd_have}" ]] && _dd_have=0
+        if [[ ${_dd_exp} -eq 0 ]] || [[ ${_dd_have} -lt ${_dd_exp} ]]; then
+            if [[ ${_dd_exp} -eq 0 ]]; then
+                echo " ERROR: ${tck_list[$q]}: no recipe with VOI segments at ${_dd_recipe} — not tracking it" | tee -a ${prep_log2}
+            else
+                echo " ERROR: ${tck_list[$q]}: VOI marker records ${_dd_have}/${_dd_exp} segments (incomplete VOI set) — not tracking it; run KUL_FWT_make_VOIs_4Temp.sh again to rebuild its VOIs" | tee -a ${prep_log2}
+            fi
+            fwt_failed_bundles+=("${tck_list[$q]} (incomplete VOIs)")
+            continue
+        fi
+        runnable_idx+=("$q")
     done
+    unset _dd_recipe _dd_exp _dd_have
 
     # pass 2: sort runnable indices ascending by seed count (nosts_list) --
     # small/fast bundles dispatch first, large/slow ones last, so
@@ -781,7 +918,7 @@ function KUL_dispatch_bundles {
         TCK_to_make="${tck_list[$q]}"
         ns="${nosts_list[$q]}"
 
-        echo "Bundle ${TCK_to_make}: see ${output_d}/KUL_FWT_TCKs_GT_log_${subj}_${TCK_to_make}_${d}.txt" | tee -a ${prep_log2}
+        echo "Bundle ${TCK_to_make}: see ${output_d}/KUL_FWT_TCKs_GT_log_${subj}_${TCK_to_make}_${d}.txt" | tee -a ${prep_log_main}
         prep_log2="${output_d}/KUL_FWT_TCKs_GT_log_${subj}_${TCK_to_make}_${d}.txt"
 
         KUL_throttle "$bundles_simultaneous"
@@ -817,10 +954,25 @@ function KUL_dispatch_bundles {
 
         make_bundle &
         running_threads[$!]=$ncpu_per_bundle
+        bundle_pids[$!]="${TCK_to_make}"
 
     done
 
-    wait   # barrier: all backgrounded bundles from this call finish before continuing
+    # back to the run's main log (prep_log2 now names the last bundle's log)
+    prep_log2="${prep_log_main}"
+
+    # Barrier: every bundle of this call finishes before continuing. Per PID, not a plain
+    # `wait`, which discarded each bundle's exit status: a bundle whose task_exec failed
+    # (exit 1 in its subshell) went unnoticed and the run still ended with exit 0.
+    # (KUL_throttle's `wait -n` reaps some of them earlier; bash keeps their status for
+    # this `wait PID`.)
+    local _pid
+    for _pid in "${!bundle_pids[@]}"; do
+        if ! wait "${_pid}"; then
+            echo " ERROR: bundle ${bundle_pids[$_pid]} failed (see ${output_d}/KUL_FWT_TCKs_GT_log_${subj}_${bundle_pids[$_pid]}_${d}.txt)" | tee -a ${prep_log2}
+            fwt_failed_bundles+=("${bundle_pids[$_pid]}")
+        fi
+    done
 
 }
 
@@ -872,6 +1024,89 @@ function task_exec {
 
 }
 
+
+# FOD provenance stamp (${prep_d}/fod_source.txt). The FOD is chosen at run time (SS3T before
+# an auto-discovered LoRE-SD ODF, -L/-U/-N/-W, and the -cutoff that goes with it), but the
+# cached outputs (fixel metrics, SIFT2 weights, whole-brain and bundle tractograms) are
+# reused on existence alone, so a rerun after that choice changed mixed old and new
+# results without a word. The stamp records the FOD (relative to -d), its kind, and the
+# cutoff per tracking mode/algorithm; a mismatch with cached outputs present stops the run.
+# $1: FOD in use, $2: its kind
+function KUL_FWT_check_fod_stamp {
+
+    local _stamp="${prep_d}/fod_source.txt"
+    local _fod_rel="${1#${d_dir%/}/}"
+    local _kind="$2"
+    local _key="cutoff_T${T_app}_${algo_f}"
+    local _cut="${fod_cutoff_opt:-mrtrix_default}"
+    local _old_fod _old_kind _old_cut _why="" _f
+    local -a _fod_caches=() _trk_caches=()
+
+    [[ -d "${prep_d}/fixel_metrics" ]] && _fod_caches+=("${prep_d}/fixel_metrics/ (and fd, disp, peaks, peakcount.nii.gz in ${prep_d})")
+    for _f in "${TCKs_outd}/sub-${subj}${ses_str}_sift2_ws.txt" "${TCKs_outd}"/sub-${subj}${ses_str}_WB_TCKs_*.tck; do
+        [[ -e "${_f}" ]] && _trk_caches+=("${_f}")
+    done
+    while IFS= read -r _f; do
+        [[ -n "${_f}" ]] && _trk_caches+=("${_f}/ (bundle outputs)")
+    done < <(find "${TCKs_outd}" -mindepth 2 -maxdepth 2 -type f \( -name "*_initial_*.tck" -o -name "*_fin_*.tck" \) -printf '%h\n' 2>/dev/null | sort -u)
+
+    if [[ -f "${_stamp}" ]]; then
+
+        _old_fod=$(sed -n 's/^fod=//p' "${_stamp}" | head -1)
+        _old_kind=$(sed -n 's/^fod_kind=//p' "${_stamp}" | head -1)
+        _old_cut=$(sed -n "s/^${_key}=//p" "${_stamp}" | head -1)
+
+        if [[ "${_old_fod}" != "${_fod_rel}" ]] || [[ "${_old_kind}" != "${_kind}" ]]; then
+            _why="the FOD changed: cached outputs were made from ${_old_kind} ${_old_fod}, this run uses ${_kind} ${_fod_rel}"
+            _trk_caches=("${_fod_caches[@]}" "${_trk_caches[@]}")
+        elif [[ -n "${_old_cut}" ]] && [[ "${_old_cut}" != "${_cut}" ]]; then
+            # the cutoff only affects tractograms, not the fixel metrics
+            _why="the tckgen cutoff for -T ${T_app} ${algo_f} changed: cached tractograms were made with ${_old_cut}, this run uses ${_cut}"
+        fi
+
+        if [[ -n "${_why}" ]]; then
+
+            if [[ ${#_trk_caches[@]} -gt 0 ]]; then
+                echo " ERROR: ${_why}." | tee -a ${prep_log2}
+                echo "        Rerunning would mix old and new results. Delete these cached outputs and ${_stamp}," | tee -a ${prep_log2}
+                echo "        or write this run to another output folder (-o):" | tee -a ${prep_log2}
+                for _f in "${_trk_caches[@]}"; do
+                    echo "          ${_f}" | tee -a ${prep_log2}
+                done
+                exit 2
+            fi
+
+            echo " ${_why}; nothing affected is cached, so the stamp ${_stamp} is updated" | tee -a ${prep_log2}
+            if [[ "${_old_fod}" != "${_fod_rel}" ]] || [[ "${_old_kind}" != "${_kind}" ]]; then
+                rm -f "${_stamp}"
+            else
+                sed -i "/^${_key}=/d" "${_stamp}"
+                echo "${_key}=${_cut}" >> "${_stamp}"
+            fi
+
+        elif [[ -z "${_old_cut}" ]]; then
+
+            echo "${_key}=${_cut}" >> "${_stamp}"
+
+        fi
+
+    elif [[ ${#_fod_caches[@]} -gt 0 ]] || [[ ${#_trk_caches[@]} -gt 0 ]]; then
+
+        echo " WARNING: cached outputs exist but no ${_stamp} (made before FWT recorded the FOD): assuming they come from" | tee -a ${prep_log2}
+        echo "          ${_kind} ${_fod_rel} with tckgen cutoff ${_cut}. If not, delete them and the stamp:" | tee -a ${prep_log2}
+        for _f in "${_fod_caches[@]}" "${_trk_caches[@]}"; do
+            echo "          ${_f}" | tee -a ${prep_log2}
+        done
+
+    fi
+
+    if [[ ! -f "${_stamp}" ]]; then
+        printf 'fod=%s\nfod_kind=%s\n%s=%s\n' "${_fod_rel}" "${_kind}" "${_key}" "${_cut}" > "${_stamp}"
+    fi
+
+    echo " FOD in use: ${_kind} ${_fod_rel}, tckgen cutoff ${_cut} (recorded in ${_stamp})" | tee -a ${prep_log2}
+
+}
 
 # function for tckedit or tckgen for each bundle
 
@@ -1348,6 +1583,14 @@ function make_bundle {
     # away on a bundle whose constraints make -select unreachable. 10000x keeps 10x
     # tckgen's own default headroom while guaranteeing termination.
     seeds_cap=$(( 10000 * ns ))
+    # -D: tckgen's own default budget (1000 x -select) instead -- no -seeds at all.
+    if [[ "${D_flag}" -eq 1 ]]; then
+        seeds_opt=""
+        echo " tckgen seeding for ${TCK_2_make}: tckgen default (1000 x -select = $(( 1000 * ns )) seeds max; -D)" | tee -a ${prep_log2}
+    else
+        seeds_opt=" -seeds ${seeds_cap}"
+        echo " tckgen seeding for ${TCK_2_make}: -seeds ${seeds_cap} (10000 x -select, default)" | tee -a ${prep_log2}
+    fi
 
     # run tckgen or tckedit depending on the ${T_app}
     # Must differentiate between BST and WBTS
@@ -1357,20 +1600,21 @@ function make_bundle {
     # ThR, MdLF -- tracked inside the full brain mask with sulcal CSF included, and nothing
     # prevented a streamline crossing a sulcus as long as there was FOD amplitude on the
     # far side. The include/exclude VOIs do not help here: they constrain where a bundle
-    # ends, not what it does between the inclusions. That also matters more now the FOD
-    # cutoff is 0.05 for every reconstruction rather than 0.10, because bridging a thin CSF
-    # gap is exactly what a lower termination threshold permits.
+    # ends, not what it does between the inclusions. It matters more still whenever the FOD
+    # cutoff is lowered below MRtrix's 0.10 default (this script's default; only -X lowers
+    # it here), because bridging a thin CSF gap is exactly what a lower termination
+    # threshold permits.
     #
     # Falls back to the full brain mask if the minCSF image is missing: this is now every
     # bundle's mask rather than four families', so an absent file should degrade the run
     # rather than break all of it.
-    if [[ -f "${T1_BM_inFA_minCSF}" ]]; then
+    if [[ -f "${T1_BM_inFOD_minCSF}" ]]; then
 
-        tracking_mask="${T1_BM_inFA_minCSF}"
+        tracking_mask="${T1_BM_inFOD_minCSF}"
 
     else
 
-        echo " WARNING: ${T1_BM_inFA_minCSF} not found — using the full brain mask for ${TCK_2_make}; streamlines may cross sulcal CSF" | tee -a ${prep_log2}
+        echo " WARNING: ${T1_BM_inFOD_minCSF} not found — using the full brain mask for ${TCK_2_make}; streamlines may cross sulcal CSF" | tee -a ${prep_log2}
 
         tracking_mask="${T1_brain_mask_inFOD}"
 
@@ -1416,7 +1660,7 @@ function make_bundle {
         # step_opt/seed_direction_opt are empty unless -Z/-O are set, so they drop out
         # cleanly otherwise.
         cmd_str="tckgen -force -nthreads ${ncpu_per_bundle} -algorithm ${algo_f} -angle 60 \
-        -select ${ns} -seeds ${seeds_cap} ${step_opt} ${seed_direction_opt} -maxlength 280 -minlength 20 ${fod_cutoff_opt} -stop \
+        -select ${ns}${seeds_opt} ${step_opt} ${seed_direction_opt} -maxlength 280 -minlength 20 ${fod_cutoff_opt} -stop \
         -mask ${tracking_mask} ${seeds_str} ${includes_str} ${excludes_str} ${auto_X} ${tracking_source} ${tck_init}"
 
     elif [[ ${T_app} == 2 ]]; then
@@ -1456,7 +1700,7 @@ function make_bundle {
         tck_init_inT="${TCK_out}/${TCK_2_make}_initial_${T}_${algo_f}_inMNI.tck"
 
         cmd_str="tckgen -force -nthreads ${ncpu_per_bundle} -algorithm ${algo_f} \
-        -select ${ns} -seeds ${seeds_cap} ${step_opt} ${seed_direction_opt} -angle 60 -maxlength 280 -minlength 20 ${fod_cutoff_opt} -stop \
+        -select ${ns}${seeds_opt} ${step_opt} ${seed_direction_opt} -angle 60 -maxlength 280 -minlength 20 ${fod_cutoff_opt} -stop \
         -mask ${tracking_mask} ${seeds_str} ${includes_str} ${excludes_str} ${auto_X} ${tracking_source} ${tck_init}"
 
     elif [[ ${T_app} == 5 ]]; then
@@ -1477,7 +1721,7 @@ function make_bundle {
         # at the ribbon instead of after the streamline has already crossed deep into
         # a gyrus.
         cmd_str="tckgen -force -nthreads ${ncpu_per_bundle} -algorithm ${algo_f} -angle 60 \
-        -select ${ns} -seeds ${seeds_cap} ${step_opt} ${seed_direction_opt} -maxlength 280 -minlength 20 ${fod_cutoff_opt} -stop \
+        -select ${ns}${seeds_opt} ${step_opt} ${seed_direction_opt} -maxlength 280 -minlength 20 ${fod_cutoff_opt} -stop \
         -mask ${tracking_mask} ${seeds_str} ${includes_str} ${excludes_str} ${auto_X} ${tracking_source} ${tck_init}"
 
     fi
@@ -1546,8 +1790,17 @@ function make_bundle {
 
         if [[ ${TCK_2_make} == *"CST"* ]] || [[ ${TCK_2_make} == *"PyT"* ]] || [[ ${TCK_2_make} == *"ML_"* ]]; then
 
-            # Cortical terminus: unconditional either_end, not gated on size or -K.
-            drawn_incs_str+=$(printf " --drawn_roi %s either_end include %s "  "${TCK_I_b[1]}" "${_either_end_dist}")
+            # Terminus: the LAST inclusion VOI, not index 1 (see KUL_FWT_make_TCKs.sh): for
+            # ML (incs1 brainstem, incs2 VPL/VPM, incs3 S1) [1] put either_end on the
+            # thalamic waypoint and dropped the cortex, emptying ML_LT/ML_RT at filt1.
+            # Waypoints in between get "any".
+            for vi in ${TCK_I_b[@]:1:$((vsz-2))}; do
+
+                drawn_incs_str+=$(printf " --drawn_roi %s any include "  "${vi}")
+
+            done
+
+            drawn_incs_str+=$(printf " --drawn_roi %s either_end include %s "  "${TCK_I_b[${vsz}-1]}" "${_either_end_dist}")
 
         elif [[ ${vsz} -eq 2 ]]; then
 
@@ -1564,7 +1817,8 @@ function make_bundle {
 
             done
 
-            drawn_incs_str+=$(printf " --drawn_roi %s any include "  "${TCK_I_b[${vsz}-1]}")
+            # Terminus: one either_end, as for every other bundle shape (DRT, CPCT had none).
+            drawn_incs_str+=$(printf " --drawn_roi %s either_end include %s "  "${TCK_I_b[${vsz}-1]}" "${_either_end_dist}")
 
         fi
 
@@ -1618,6 +1872,17 @@ function make_bundle {
         else
 
             task_in="${cmd_str}"
+
+            task_exec
+
+            # cmd_str only regenerates tck_init: refresh tck_init_rs/_inT too, or every
+            # later step keeps reading the stale near-empty file that routed us here
+            # (same fix as KUL_FWT_make_TCKs.sh)
+            task_in="tckresample -force -nthreads ${ncpu_per_bundle} -num_points 101 ${tck_init} ${tck_init_rs}"
+
+            task_exec
+
+            task_in="tcktransform -force ${tck_init_rs} ${TCKs_w2temp} ${tck_init_inT}"
 
             task_exec
 
@@ -1869,7 +2134,7 @@ function make_bundle {
 
                             # Same helper and same bounds as the default chain's
                             # filt3 step -- see the comment there.
-                            task_in="KUL_FWT_reject_outliers.py -f ${Outlier_opts} --reference ${temp_fod1} \
+                            task_in="${KUL_FWT_py} ${function_path}/KUL_FWT_reject_outliers.py -f ${Outlier_opts} --reference ${temp_fod1} \
                             --remaining_bundle ${tck_rfilt_outlier_rejects} --json_out ${tck_rfilt_outlier_json} \
                             ${tck_rfilt_loop} ${tck_rfilt_outlier}"
 
@@ -1934,6 +2199,7 @@ function make_bundle {
                                         --model_clustering_thr 4 \
                                         --pruning_thr 8 \
                                         --slr_threads ${ncpu_per_bundle} \
+                                        --seed ${_reco_i} \
                                         --inverse \
                                         -v INFO \
                                         ${_reco_sub} \
@@ -2027,7 +2293,7 @@ function make_bundle {
                         # input -- task_exec aborts the bundle on any nonzero
                         # status, and a missing filt3 breaks the smoothing step
                         # below it.
-                        task_in="KUL_FWT_reject_outliers.py -f ${Outlier_opts} --reference ${temp_fod1} \
+                        task_in="${KUL_FWT_py} ${function_path}/KUL_FWT_reject_outliers.py -f ${Outlier_opts} --reference ${temp_fod1} \
                         --remaining_bundle ${tck_filt3_rejects} --json_out ${tck_filt3_json} \
                         ${tck_filt2} ${tck_filt3}"
 
@@ -2070,6 +2336,7 @@ function make_bundle {
                             --model_clustering_thr 4 \
                             --pruning_thr 8 \
                             --slr_threads ${ncpu_per_bundle} \
+                            --seed ${reco_seed} \
                             --inverse \
                             -v INFO \
                             ${tck_filt4_inT} \
@@ -2082,6 +2349,23 @@ function make_bundle {
                             task_in="tcktransform -force ${tck_filt5_inT} ${TCKs_wfromtemp} ${tck_filt5}"
 
                             task_exec
+
+                            # As in KUL_FWT_make_TCKs.sh: if recobundles ran but kept nothing, keep the
+                            # empty result as _failed.tck and fall back to the pre-RecoBundles stage (an
+                            # empty fin crashed the QQ centroid step, which ended the bundle before its
+                            # screenshots)
+                            count_checker=($(tckinfo ${tck_filt5} | grep "count:" | cut -d ":" -f2))
+
+                            if [[ ${count_checker[0]} -eq 0 ]]; then
+
+                                echo " WARNING: recobundles left 0 streamlines for ${TCK_2_make} -- falling back to the pre-RecoBundles bundle" | tee -a ${prep_log2}
+
+                                task_in="mv ${tck_filt5} $(dirname ${tck_filt5})/$(basename ${tck_filt5} .tck)_failed.tck && \
+                                mv ${tck_filt4} ${tck_filt5} && mv ${tck_filt4_inT} ${tck_filt5_inT}"
+
+                                task_exec
+
+                            fi
 
                         else
 
@@ -2139,7 +2423,7 @@ function make_bundle {
 
                 if [[ -f ${tck_filt1} ]] && [[ ! -f ${tck_filt2} ]]; then
 
-                    task_in="KUL_FWT_FBC_4TCKs.py -i ${tck_filt1} -r ${temp_fod1} -o ${tck_filt2}"
+                    task_in="${KUL_FWT_py} ${function_path}/KUL_FWT_FBC_4TCKs.py -i ${tck_filt1} -r ${temp_fod1} -o ${tck_filt2}"
 
                     task_exec
 
@@ -2193,6 +2477,7 @@ function make_bundle {
                             --model_clustering_thr 4 \
                             --pruning_thr 8 \
                             --slr_threads ${ncpu_per_bundle} \
+                            --seed ${reco_seed} \
                             --inverse \
                             -v INFO \
                             ${tck_filt4_inT} \
@@ -2206,9 +2491,15 @@ function make_bundle {
 
                             task_exec
 
+                            # As in KUL_FWT_make_TCKs.sh: if recobundles ran but kept nothing, keep the
+                            # empty result as _failed.tck and fall back to the pre-RecoBundles stage (an
+                            # empty fin crashed the QQ centroid step, which ended the bundle before its
+                            # screenshots)
                             count_checker=($(tckinfo ${tck_filt5} | grep "count:" | cut -d ":" -f2))
 
                             if [[ ${count_checker[0]} -eq 0 ]]; then
+
+                                echo " WARNING: recobundles left 0 streamlines for ${TCK_2_make} -- falling back to the pre-RecoBundles bundle" | tee -a ${prep_log2}
 
                                 task_in="mv ${tck_filt5} $(dirname ${tck_filt5})/$(basename ${tck_filt5} .tck)_failed.tck && \
                                 mv ${tck_filt4} ${tck_filt5} && mv ${tck_filt4_inT} ${tck_filt5_inT}"
@@ -2241,14 +2532,11 @@ function make_bundle {
                         fi
                     fi
 
-                    if [[ ! -f "${TCK_out}/${TCK_2_make}_fin_map_${T}_${algo_f}_inMNI.nii.gz" ]]; then
-
-                        task_in="tckmap -precise -force -nthreads ${ncpu_per_bundle} -template ${UKBB_temp} ${tck_filt5_inT} \
-                        ${TCK_out}/${TCK_2_make}_fin_map_${T}_${algo_f}_inMNI.nii.gz"
-
-                        task_exec
-
-                    fi
+                    # No early _fin_map_inMNI tckmap here any more (KUL_FWT_make_TCKs.sh has
+                    # none): writing it at this point made the block just below, which is
+                    # gated on that same file, skip the native fin_map/fin_map_mask and log
+                    # "Streamlines filtering failed" for every successful O* bundle. That
+                    # block writes the _inMNI map itself.
 
                 else
 
@@ -2372,9 +2660,14 @@ function make_bundle {
             # and curvature are per-streamline scalars, so -stat_vox sum just
             # reproduces streamline density; -stat_vox mean divides that out. tdi
             # stays sum -- that's the actual definition of track density.
-            task_in="tckmap -precise -force -stat_vox mean -contrast length -template ${temp_fod1} ${tck_rs1_innat} ${TCK_out}/QQ/${TCK_2_make}_fin_${T}_${algo_f}_length.nii.gz \
-            && tckmap -precise -force -stat_vox mean -contrast curvature -template ${temp_fod1} ${tck_rs1_innat} ${TCK_out}/QQ/${TCK_2_make}_fin_${T}_${algo_f}_curve.nii.gz \
-            && tckmap -precise -force -stat_vox sum -contrast tdi -template ${temp_fod1} ${tck_rs1_innat} ${TCK_out}/QQ/${TCK_2_make}_fin_${T}_${algo_f}_tdi.nii.gz"
+            # Mapped from the final bundle itself (tck_filt5), as KUL_FWT_make_TCKs.sh does,
+            # not from its 101-point resample (tck_rs1_innat): resampling every streamline
+            # to a fixed point count gives each one its own point spacing, and the curvature
+            # contrast is computed from those points, so the maps would describe the
+            # resample rather than the bundle as tracked.
+            task_in="tckmap -precise -force -stat_vox mean -contrast length -template ${temp_fod1} ${tck_filt5} ${TCK_out}/QQ/${TCK_2_make}_fin_${T}_${algo_f}_length.nii.gz \
+            && tckmap -precise -force -stat_vox mean -contrast curvature -template ${temp_fod1} ${tck_filt5} ${TCK_out}/QQ/${TCK_2_make}_fin_${T}_${algo_f}_curve.nii.gz \
+            && tckmap -precise -force -stat_vox sum -contrast tdi -template ${temp_fod1} ${tck_filt5} ${TCK_out}/QQ/${TCK_2_make}_fin_${T}_${algo_f}_tdi.nii.gz"
 
             task_exec
 
@@ -2386,7 +2679,7 @@ function make_bundle {
 
             task_exec
 
-            task_in="KUL_FWT_plot_bundle_connectivity.py ${tck_rs1_innat} ${CFP_aparc_inFOD} ${TCK_out}/QQ"
+            task_in="${KUL_FWT_py} ${function_path}/KUL_FWT_plot_bundle_connectivity.py ${tck_rs1_innat} ${CFP_aparc_inFOD} ${TCK_out}/QQ"
 
             task_exec
 
@@ -2412,11 +2705,12 @@ function make_bundle {
                 # See KUL_FWT_make_TCKs.sh for why: regenerate the spider pages now,
                 # over whatever bundles have QQ_done so far, so a run can be checked
                 # bundle-by-bundle instead of only once every bundle has finished.
-                if [[ "${Q_flag}" -eq 1 ]] && command -v KUL_FWT_bundle_spider_plot.py >/dev/null 2>&1; then
+                if [[ "${Q_flag}" -eq 1 ]] && [[ -f "${function_path}/KUL_FWT_bundle_spider_plot.py" ]]; then
                     (
                         flock -w 120 202 || exit 0
-                        KUL_FWT_bundle_spider_plot.py "${TCKs_outd}" "${subj}" "${ses_str}"
-                    ) 202>"${TCKs_outd}/.spider_plot.lock" >> ${prep_log2} 2>&1
+                        "${KUL_FWT_py}" "${function_path}/KUL_FWT_bundle_spider_plot.py" "${TCKs_outd}" "${subj}" "${ses_str}"
+                    ) 202>"${TCKs_outd}/.spider_plot.lock" >> ${prep_log2} 2>&1 \
+                        || echo "WARNING: spider plot regeneration failed after ${TCK_2_make} (see the lines above); the end-of-run call retries it" | tee -a ${prep_log2}
                 fi
             else
                 echo "ERROR: ${TCK_2_make}_fin_${T}_${algo_f} QQ tractometry failed, not marking QQ done" | tee -a ${prep_log2}
@@ -2426,52 +2720,117 @@ function make_bundle {
 
     fi
 
+    # TrackVis .trk beside the .tck, so the bundle can be loaded in freeview
+    # (which reads .trk but not MRtrix .tck) as well as mrview. Same block as
+    # KUL_FWT_make_TCKs.sh, see there for the full reasoning.
+    #
+    # Reference is temp_fod1 (fod_template_firstvol.nii.gz, the l=0 volume of the
+    # FOD template), NOT the -F FreeSurfer volume: KUL_FWT_make_VOIs_4Temp.sh warps
+    # every label into FOD template space on the temp_fod1 grid, so tracking -- and
+    # these streamlines -- happen in that space. temp_fod1 is the template-script
+    # counterpart of the single-subject script's subj_FA, and is the same reference
+    # already used here for the -R occurrence-vote .trk -> .tck conversion. An
+    # FS-space reference would only coincide with it under make_VOIs_4Temp -I.
+    #
+    # Optional (warning if scilpy is not on PATH), and placed before Screenshots
+    # so a screenshot crash, which exits this bundle's subshell, cannot block it.
+    _fwt_fin_tck="${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}.tck"
+    _fwt_out_trk="${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}.trk"
+    # also remade when the .tck is newer (a rerun that remade the bundle)
+    if [[ -f "${_fwt_fin_tck}" ]] && { [[ ! -f "${_fwt_out_trk}" ]] || [[ "${_fwt_fin_tck}" -nt "${_fwt_out_trk}" ]]; }; then
+
+        if command -v scil_tractogram_convert >/dev/null 2>&1; then
+
+            if scil_tractogram_convert "${_fwt_fin_tck}" "${_fwt_out_trk}" \
+                --reference "${temp_fod1}" -f >/dev/null 2>&1; then
+                echo "${TCK_2_make}_fin_${T}_${algo_f} .trk written for freeview" | tee -a ${prep_log2}
+            else
+                echo "WARNING: .trk conversion failed for ${TCK_2_make}_fin_${T}_${algo_f}" | tee -a ${prep_log2}
+            fi
+
+        else
+
+            echo "WARNING: scil_tractogram_convert not found, skipping .trk for ${TCK_2_make}" | tee -a ${prep_log2}
+
+        fi
+
+    fi
+
     # Screenshots workflow
-    # we use template warped TCKs for SCs
-    if [[ "${S_flag}" -eq 1 ]] && [[ ! ${filt_fl2} == 0 ]]; then
+    # Runs under -f 0 too, as in KUL_FWT_make_TCKs.sh (whose -f 0 guard here was
+    # dropped as a bug fix in 2023): with filtering off the initial bundle is moved
+    # to the fin names above, so there is a fin bundle to render.
+    if [[ "${S_flag}" -eq 1 ]]; then
 
         if [[ -f "${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}_inMNI.tck" ]] && [[ ! -f "${TCK_out}/Screenshots/${TCK_2_make}_fin_${T}_${algo_f}_Sc_done.done" ]]; then
 
+            # In a subshell: a screenshot crash (fury, seen on CST) exits only this part, through
+            # task_exec, and is a warning: the bundle itself is fine, and no Sc_done marker is
+            # written, so a rerun retries the screenshots.
+            if (
             # WIP, need to adapt to non-MNI registered data
             # this means we must apply a warp to the bundles
             # and use the T1 in MNI space
             # luckily the UKBB template we're using is already in MNI space
-            task_in="KUL_FWT_SCs_TCKs.py -i ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}_inMNI.tck -m ${prep_d} -v ${ROIs_d}/${TCK_2_make}_VOIs_inMNI"
+            task_in="${KUL_FWT_py} ${function_path}/KUL_FWT_SCs_TCKs.py -i ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}_inMNI.tck -m ${prep_d} -v ${ROIs_d}/${TCK_2_make}_VOIs_inMNI"
 
             task_exec
 
             # scil SCs need an explicit mentioning of laterality
             # furthermore, we have other scil tools to use for visualization purposes
             # e.g. mosaic
-            # export QT_QPA_PLATFORM=offscreen 
+            # export QT_QPA_PLATFORM=offscreen
 
-            if [[ ${TCK_2_make} == *"_RT_"* ]]; then
+            # Template-space ("native" here) bundle + the FS brain warped into FOD template
+            # space (sub_T1inFOD), not the _inMNI.tck on subj_T1_in_UKBB: as in
+            # KUL_FWT_make_TCKs.sh, the _inMNI.tck is the output of a nonlinear ANTs warp
+            # into UKBB space, which deforms streamline geometry. --target_template lets
+            # scil_viz_bundle_screenshot_mni frame the views with its own affine-only
+            # registration to MNI (its auto-framing badly crops a non-MNI volume without
+            # it), which keeps the template's own proportions. See make_TCKs.sh for the
+            # full reasoning.
+            mni_target="${FSLDIR}/data/standard/MNI152_T1_1mm_brain.nii.gz"
 
-                task_in="scil_viz_bundle_screenshot_mni -f --right --local_coloring 
+            # Right-hemisphere bundles are named *_RT (e.g. AF_all_RT): the old *"_RT_"*
+            # test never matched them, so --right was never passed and their sagittal
+            # glass view (nilearn 'l' mode keeps only x<0) came out as an empty outline.
+            if [[ ${TCK_2_make} == *_RT || ${TCK_2_make} == *_RT_* ]]; then
+
+                task_in="scil_viz_bundle_screenshot_mni -f --right --local_coloring \
+                --target_template ${mni_target} \
                 --out_dir ${TCK_out}/Screenshots --output_suffix \
                 ${TCK_2_make}_fin_${T}_${algo_f}+anat \
-                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}_inMNI.tck ${subj_T1_in_UKBB} \
-                && scil_viz_bundle_screenshot_mni -f --right --local_coloring --out_dir \
+                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}.tck ${sub_T1inFOD} \
+                && scil_viz_bundle_screenshot_mni -f --right --local_coloring \
+                --target_template ${mni_target} --out_dir \
                 ${TCK_out}/Screenshots --anat_opacity 0 --output_suffix \
                 ${TCK_2_make}_fin_${T}_${algo_f} \
-                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}_inMNI.tck ${subj_T1_in_UKBB}"
+                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}.tck ${sub_T1inFOD}"
 
                 task_exec
 
             else
 
                 task_in="scil_viz_bundle_screenshot_mni -f --local_coloring \
+                --target_template ${mni_target} \
                 --out_dir ${TCK_out}/Screenshots --output_suffix \
                 ${TCK_2_make}_fin_${T}_${algo_f}+anat \
-                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}_inMNI.tck ${subj_T1_in_UKBB} \
-                && scil_viz_bundle_screenshot_mni -f --local_coloring --out_dir \
+                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}.tck ${sub_T1inFOD} \
+                && scil_viz_bundle_screenshot_mni -f --local_coloring \
+                --target_template ${mni_target} --out_dir \
                 ${TCK_out}/Screenshots --anat_opacity 0 --output_suffix \
                 ${TCK_2_make}_fin_${T}_${algo_f} \
-                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}_inMNI.tck ${subj_T1_in_UKBB}"
+                ${TCK_out}/${TCK_2_make}_fin_${T}_${algo_f}.tck ${sub_T1inFOD}"
 
                 task_exec
 
             fi
+
+            # scil_viz_bundle_screenshot_mni writes 3D and glass views on every call, but its
+            # glass brain is drawn from the tract density map alone (--anat_opacity is not
+            # used there), so the +anat call's glass PNGs are byte-identical to the
+            # tract-only ones. Drop them; KUL_FWT_bundle_report.py no longer offers that tab.
+            rm -f "${TCK_out}"/Screenshots/{sagittal,coronal,axial}_${TCK_2_make}_fin_${T}_${algo_f}+anat_glass.png
 
             mkdir -p "${TCK_out}/Screenshots/mosaic_${T}_${algo_f}"
 
@@ -2481,7 +2840,22 @@ function make_bundle {
 
             task_exec
 
-            touch "${TCK_out}/Screenshots/${TCK_2_make}_fin_${T}_${algo_f}_Sc_done.done" && echo "${TCK_2_make}_fin_${T}_${algo_f} screenshots work is done" | tee -a ${prep_log2}
+            ); then
+                touch "${TCK_out}/Screenshots/${TCK_2_make}_fin_${T}_${algo_f}_Sc_done.done" && echo "${TCK_2_make}_fin_${T}_${algo_f} screenshots work is done" | tee -a ${prep_log2}
+            else
+                echo "WARNING: screenshots failed for ${TCK_2_make} (see above); the tractogram is fine, a rerun retries them" | tee -a ${prep_log2}
+            fi
+
+            # As in KUL_FWT_make_TCKs.sh: rebuild the contact sheet over whatever bundles have
+            # screenshots so far, so a long template run can be checked before it finishes.
+            if [[ -f "${function_path}/KUL_FWT_bundle_report.py" ]]; then
+                (
+                    flock -w 120 203 || exit 0
+                    "${KUL_FWT_py}" "${function_path}/KUL_FWT_bundle_report.py" "${TCKs_outd}" "${subj}" "${ses_str}" \
+                        --expected "${fwt_report_expected}" --state running
+                ) 203>"${TCKs_outd}/.bundle_report.lock" >> ${prep_log2} 2>&1 \
+                    || echo "WARNING: bundle report update failed after ${TCK_2_make} (see the lines above); the end-of-run call retries it" | tee -a ${prep_log2}
+            fi
 
         fi
 
@@ -2866,7 +3240,16 @@ elif [[ -f "${ROIs_d}/Part1.done" ]] && [[ -f "${ROIs_d}/Part2.done" ]]; then
     # amplitudes than a single subject's, since inter-subject registration residuals
     # smear the peaks. So reaching the same anatomical extent as a subject-space run
     # may want a cutoff BELOW MRtrix's default, not the 0.08 above it that was here.
+    #
+    # -T 4 (seeds on the grey-white matter interface) gets 0.05, as in
+    # KUL_FWT_make_TCKs.sh: it mimics MRtrix's ACT, which halves its default under -act.
+    # -T 5 keeps the default here: make_TCKs.sh gives it 0.05 on a msmt_csd FOD only, and a
+    # population template FOD does not record whether it came from msmt_csd or SS3T.
     fod_cutoff_opt=""
+    _cutoff_why=""
+    if [[ ${T_app} -eq 4 ]]; then
+        fod_cutoff_opt="-cutoff 0.05"; _cutoff_why="-T 4 (ACT-like: MRtrix halves its default under ACT)"
+    fi
 
     # For the tensor and FACT algorithms -cutoff is an FA threshold, not an FOD
     # amplitude, and the two are not on the same scale: 0.05 FA would track through
@@ -2893,6 +3276,19 @@ elif [[ -f "${ROIs_d}/Part1.done" ]] && [[ -f "${ROIs_d}/Part2.done" ]]; then
 
         echo " tckgen cutoff set explicitly to ${cutoff_val} (-X) " | tee -a ${prep_log2}
 
+    elif [[ -n "${fod_cutoff_opt}" ]]; then
+
+        echo " tckgen cutoff set to 0.05 for ${_cutoff_why}; pass -X to override " | tee -a ${prep_log2}
+
+    fi
+
+    # stop here if cached outputs were made from another FOD or cutoff (see the function)
+    KUL_FWT_check_fod_stamp "${subj_fod}" "template"
+
+    # Each bundle falls back to the full brain mask when the CSF-stripped one is missing,
+    # with a warning in its own log only. Say it once in the main log too.
+    if [[ ! -f "${T1_BM_inFOD_minCSF}" ]]; then
+        echo " WARNING: ${T1_BM_inFOD_minCSF} not found — every bundle will track in the full brain mask (streamlines may cross sulcal CSF). Run KUL_FWT_make_VOIs_4Temp.sh again to rebuild it." | tee -a ${prep_log2}
     fi
 
     if [[ ${algo_f} == "iFOD2" ]] || [[ ${algo_f} == "iFOD1" ]] || [[ ${algo_f} == "SD_Stream" ]]; then
@@ -3131,6 +3527,13 @@ elif [[ -f "${ROIs_d}/Part1.done" ]] && [[ -f "${ROIs_d}/Part2.done" ]]; then
 
             echo " SIFT weights found, skipping to segmentation " | tee -a ${prep_log2}
 
+            # as when they are made above; left unset here, a rerun filtered without them
+            if [[ ${algo_f} == "iFOD2" ]] || [[ ${algo_f} == "iFOD1" ]] || [[ ${algo_f} == "SD_Stream" ]]; then
+                sift_str=" -tck_weights_in ${TCKs_outd}/sub-${subj}${ses_str}_sift2_ws.txt "
+            else
+                sift_str=" "
+            fi
+
         fi
 
         # bundle segmentation here
@@ -3150,6 +3553,13 @@ elif [[ -f "${ROIs_d}/Part1.done" ]] && [[ -f "${ROIs_d}/Part2.done" ]]; then
 
     fi
 
+else
+
+    # Only one of the two markers: the VOIs run stopped part-way. Without this branch the
+    # script went on to the end and exited 0 without tracking anything.
+    echo " ERROR: only one of ${ROIs_d}/Part1.done and Part2.done exists — KUL_FWT_make_VOIs_4Temp.sh did not finish; run it again first" | tee -a ${prep_log2}
+    exit 2
+
 fi
 
 # See KUL_FWT_make_TCKs.sh's identical block: assembles every bundle's QQ metrics
@@ -3159,8 +3569,12 @@ if [[ "${Q_flag}" -eq 1 ]]; then
 
     echo " Assembling QQ metrics and generating spider plots per bundle " | tee -a ${prep_log2}
 
-    task_in="KUL_FWT_bundle_spider_plot.py ${TCKs_outd} ${subj} ${ses_str}"
-    task_exec
+    # Called directly, not through task_exec (which exits): a failure here must not stop
+    # the report below. It still fails the run (exit code at the end).
+    if ! "${KUL_FWT_py}" "${function_path}/KUL_FWT_bundle_spider_plot.py" "${TCKs_outd}" "${subj}" "${ses_str}" > >(tee -a "${prep_log2}") 2>&1; then
+        echo " ERROR: KUL_FWT_bundle_spider_plot.py failed (see ${prep_log2}): the QQ summary and spider plots are missing or out of date" | tee -a ${prep_log2}
+        fwt_post_failed+=("QQ spider plots (KUL_FWT_bundle_spider_plot.py)")
+    fi
 
 fi
 
@@ -3174,11 +3588,32 @@ if [[ "${S_flag}" -eq 1 ]]; then
 
     echo " Assembling the single-page bundle screenshot report " | tee -a ${prep_log2}
 
-    if command -v KUL_FWT_bundle_report.py >/dev/null 2>&1; then
-        task_in="KUL_FWT_bundle_report.py ${TCKs_outd} ${subj} ${ses_str}"
-        task_exec
+    if [[ -f "${function_path}/KUL_FWT_bundle_report.py" ]]; then
+        # Not through task_exec, which exits 1 on failure: the report is an add-on, so a
+        # failure only warns (in the main log), as the comment above says.
+        "${KUL_FWT_py}" "${function_path}/KUL_FWT_bundle_report.py" "${TCKs_outd}" "${subj}" "${ses_str}" \
+            --expected="${fwt_report_expected}" --state complete > >(tee -a "${prep_log2}") 2>&1 \
+            || echo "WARNING: KUL_FWT_bundle_report.py failed (see ${prep_log2}); the bundle report is missing or out of date" | tee -a ${prep_log2}
     else
         echo "WARNING: KUL_FWT_bundle_report.py not found, skipping the screenshot report" | tee -a ${prep_log2}
     fi
 
 fi
+
+# Bundles that failed (their background exit status, collected by KUL_dispatch_bundles) or
+# could not be tracked (no or incomplete VOIs), and failed end-of-run steps: list them and
+# exit non-zero. Callers (KUL_NIS) write FWT.done only on exit 0.
+if [[ ${#fwt_failed_bundles[@]} -gt 0 ]] || [[ ${#fwt_post_failed[@]} -gt 0 ]]; then
+
+    echo " ERROR: this run did not complete:" | tee -a ${prep_log2}
+    for _ffb in "${fwt_failed_bundles[@]}"; do
+        echo "        bundle ${_ffb}" | tee -a ${prep_log2}
+    done
+    for _ffb in "${fwt_post_failed[@]}"; do
+        echo "        ${_ffb}" | tee -a ${prep_log2}
+    done
+    exit 1
+
+fi
+
+echo " All requested bundles done" | tee -a ${prep_log2}

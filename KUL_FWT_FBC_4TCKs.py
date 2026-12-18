@@ -17,9 +17,6 @@ from dipy.tracking.fbcmeasures import FBCMeasures
 # print 'Number of arguments:', len(sys.argv), 'arguments.'
 # print 'Argument List:', str(sys.argv)
 
-# inputfile = '/media/rad/Data/TCKedit_exp/data_4_trying/PT079/sub-PT079_KUL_WBTCK_Seg_output/sub-PT079_TCKs_output/CST_LT_output/CST_LT_initial.tck'
-# reffile = '/media/rad/Data/TCKedit_exp/data_4_trying/PT079/dwiprep/sub-PT079/sub-PT079/qa/fa_reg2T1w.nii.gz'
-# outputfile = '/media/rad/Data/TCKedit_exp/data_4_trying/PT079/trial_FBC.tck'
 
 def main(argv):
     inputfile = ''

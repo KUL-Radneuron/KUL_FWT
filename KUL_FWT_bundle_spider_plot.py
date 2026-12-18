@@ -36,6 +36,7 @@ METRIC_ORDER = [
     "FA", "ADC", "AD", "RD", "TDI", "Length", "Curve",
     "FD", "Disp", "Peaks", "PeakCount",
     "LoRE_RFA", "LoRE_IntraAx", "LoRE_ExtraAx", "LoRE_FreeWater",
+    "FW_f", "FWE_FA", "FWE_MD", "FWE_AD", "FWE_RD",
 ]
 
 # scilpy/dataviz reference palette, categorical slot 1 (blue) -- single-series
