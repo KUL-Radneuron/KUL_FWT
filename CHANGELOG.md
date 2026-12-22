@@ -24,6 +24,8 @@ entries below are the detailed change log.
   found 10–60 % of the corpus callosum and misplaced the fornix, which the CC and fornix bundles use.
 - A warning when an existing `<subject>_Fx_aseg.mgz` of a recon-all-clinical subject was made the old way:
   delete it and redo the subject's VOIs.
+- New `TODO.md`: ideas, unfinished work and tests. `dev_work/` is removed: unused prototypes from 2023 (earlier versions
+  of `KUL_Voxel_mask_segment.py` and a slice plotter with its test images), still in the git history.
 
 ## Unreleased (2026-12-18 — DRT through VIM, reproducible RecoBundles)
 
