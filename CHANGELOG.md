@@ -16,6 +16,15 @@ entries below are the detailed change log.
   Never merge or pull the old branch into the new one.
 
 
+## Unreleased (2026-12-22 — corpus callosum and fornix on the real T1)
+
+- `KUL_FWT_make_VOIs.sh`, `KUL_FWT_make_VOIs_4Temp.sh`: when `<subject>_Fx_aseg.mgz` is missing, it is made with
+  `share/fs_subregions/KUL_fs_realT1.sh` (the same as in KUL_NIS and KUL_VBG): corpus callosum from `mri_cc` on
+  `synthSR.norm.mgz`, fornix from `mri_sclimbic_seg`. On recon-all-clinical's repainted `norm.mgz`, `mri_cc`
+  found 10–60 % of the corpus callosum and misplaced the fornix, which the CC and fornix bundles use.
+- A warning when an existing `<subject>_Fx_aseg.mgz` of a recon-all-clinical subject was made the old way:
+  delete it and redo the subject's VOIs.
+
 ## Unreleased (2026-12-18 — DRT through VIM, reproducible RecoBundles)
 
 ### DRT thalamic waypoint: VIM instead of VL

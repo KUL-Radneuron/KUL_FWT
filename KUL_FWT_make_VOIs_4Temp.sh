@@ -1213,13 +1213,20 @@ if [[ -z ${srch_pt1_done} ]]; then
 
         subj_FS_Fx="${FS_dir}/sub-${subj}${ses_str}_Fx_aseg.mgz"
 
-        task_in="mri_cc -aseg aseg.auto_noCCseg.mgz -o sub-${subj}${ses_str}_Fx_aseg.mgz -sdir ${FS_dir}/../.. -f -force sub-${subj}${ses_str}"
+        # corpus callosum on the real T1 and fornix from mri_sclimbic_seg (see the header of KUL_fs_realT1.sh)
+        source "${function_path}/share/fs_subregions/KUL_fs_realT1.sh"
+        task_in="KUL_fs_cc_fornix ${FS_dir}/../.. sub-${subj}${ses_str} ${ncpu}"
 
         task_exec
 
     else
 
         echo "FS fornix parcellation already done, skipping " | tee -a ${prep_log2}
+
+        if [[ -f "${FS_dir}/../scripts/recon-all-clinical.done" && ! -f "${FS_dir}/../scripts/cc_fornix.done" ]]; then
+            echo " WARNING: ${srch_Fx_aseg} was made on recon-all-clinical's repainted norm.mgz: its corpus callosum is" | tee -a ${prep_log2}
+            echo "          incomplete and its fornix misplaced. Delete it and redo this subject's VOIs to fix that." | tee -a ${prep_log2}
+        fi
 
     fi
 
